@@ -75,6 +75,32 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    # 迁移：群聊状态（normal / dissolved / dissolved_save）
+    try:
+        c.execute("ALTER TABLE chats ADD COLUMN chat_status TEXT DEFAULT 'normal'")
+    except sqlite3.OperationalError:
+        pass
+
+    # 迁移：同步是否已至少成功完成一次（用于判定解散群聊是否已有完整历史归档）
+    try:
+        c.execute("ALTER TABLE chats ADD COLUMN sync_completed INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+
+    # 回填：若 user_chats_cache 中已有 chat_status，同步回填至 chats 表
+    try:
+        c.execute("""
+            UPDATE chats SET chat_status = (
+                SELECT c.chat_status FROM user_chats_cache c
+                WHERE c.user_id = chats.user_id AND c.chat_id = chats.chat_id
+            ) WHERE EXISTS (
+                SELECT 1 FROM user_chats_cache c
+                WHERE c.user_id = chats.user_id AND c.chat_id = chats.chat_id AND c.chat_status IS NOT NULL
+            )
+        """)
+    except Exception:
+        pass
+
     # 用户群聊信息缓存表：缓存该用户在飞书加入的所有群聊
     c.execute("""
         CREATE TABLE IF NOT EXISTS user_chats_cache (
@@ -174,16 +200,40 @@ def get_chat(user_id, chat_id):
     conn.close()
     return dict(row) if row else None
 
-def add_chat(user_id, chat_id, chat_name=None, local_cache=0, feishu_name=None):
+def add_chat(user_id, chat_id, chat_name=None, local_cache=0, feishu_name=None, chat_status="normal"):
+    if not isinstance(chat_status, str):
+        chat_status = "normal"
     conn = get_db()
     try:
         conn.execute(
-            "INSERT INTO chats (user_id, chat_id, chat_name, local_cache, feishu_name) VALUES (?, ?, ?, ?, ?)",
-            (user_id, chat_id, chat_name, 1 if local_cache else 0, feishu_name)
+            "INSERT INTO chats (user_id, chat_id, chat_name, local_cache, feishu_name, chat_status) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, chat_id, chat_name, 1 if local_cache else 0, feishu_name, chat_status or "normal")
         )
         conn.commit()
     except sqlite3.IntegrityError:
         pass  # 已存在则忽略
+    conn.close()
+
+def update_chat_status(user_id, chat_id, chat_status):
+    """更新群聊状态（normal / dissolved / dissolved_save 等）"""
+    if not chat_status or not isinstance(chat_status, str):
+        return
+    conn = get_db()
+    conn.execute(
+        "UPDATE chats SET chat_status = ? WHERE user_id = ? AND chat_id = ?",
+        (chat_status, user_id, chat_id)
+    )
+    conn.commit()
+    conn.close()
+
+def update_chat_sync_completed(user_id, chat_id, sync_completed=1):
+    """更新群聊同步完成标识"""
+    conn = get_db()
+    conn.execute(
+        "UPDATE chats SET sync_completed = ? WHERE user_id = ? AND chat_id = ?",
+        (1 if sync_completed else 0, user_id, chat_id)
+    )
+    conn.commit()
     conn.close()
 
 def update_chat_feishu_name(user_id, chat_id, feishu_name):
@@ -313,6 +363,11 @@ def save_user_chats_cache(user_id, chats_list):
                 INSERT INTO user_chats_cache (user_id, chat_id, chat_name, avatar, description, chat_status, owner_id, is_owner, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """, (user_id, chat_id, chat_name, avatar, description, chat_status, owner_id, is_owner))
+            if chat_status:
+                conn.execute("""
+                    UPDATE chats SET chat_status = ?
+                    WHERE user_id = ? AND chat_id = ?
+                """, (chat_status, user_id, chat_id))
         conn.commit()
     finally:
         conn.close()

@@ -107,6 +107,11 @@ def index():
         chat["has_cache"] = local_cache.has_cache(chat["chat_id"], chat.get("chat_name"))
         lmt = chat.get("latest_message_time")
         chat["latest_message_time_str"] = timestamp_to_datetime(lmt, with_seconds=False) if lmt else ""
+        c_status = chat.get("chat_status") or "normal"
+        need_bf = bool(chat.get("local_cache")) and (chat.get("last_cached_position", 0) < chat.get("last_synced_position", 0))
+        chat["chat_status"] = c_status
+        chat["is_dissolved"] = c_status in ("dissolved", "dissolved_save")
+        chat["is_dissolved_archived"] = (c_status == "dissolved_save" and (bool(chat.get("sync_completed")) or (chat.get("record_count", 0) > 0 and not need_bf)))
     resp = make_response(render_template_string(INDEX_PAGE, user=user, chats=chats))
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp
@@ -171,6 +176,11 @@ def api_get_chats():
         chat["has_cache"] = local_cache.has_cache(chat["chat_id"], chat.get("chat_name"))
         lmt = chat.get("latest_message_time")
         chat["latest_message_time_str"] = timestamp_to_datetime(lmt, with_seconds=False) if lmt else ""
+        c_status = chat.get("chat_status") or "normal"
+        need_bf = bool(chat.get("local_cache")) and (chat.get("last_cached_position", 0) < chat.get("last_synced_position", 0))
+        chat["chat_status"] = c_status
+        chat["is_dissolved"] = c_status in ("dissolved", "dissolved_save")
+        chat["is_dissolved_archived"] = (c_status == "dissolved_save" and (bool(chat.get("sync_completed")) or (chat.get("record_count", 0) > 0 and not need_bf)))
     return jsonify({"chats": chats})
 
 @app.route("/api/chat_stats/<chat_id>", methods=["GET"])
@@ -183,6 +193,7 @@ def api_chat_stats(chat_id):
     if not client:
         return jsonify({"error": "Token 无效"}), 401
 
+    force = request.args.get("force") == "1"
     chat_config = models.get_chat(user["id"], chat_id)
     if not chat_config:
         return jsonify({"error": "群聊未配置"}), 404
@@ -193,6 +204,37 @@ def api_chat_stats(chat_id):
     synced = chat_config.get("record_count", 0) or 0
     last_pos = chat_config.get("last_synced_position", 0) or 0
     latest_create_time = chat_config.get("latest_message_time", 0) or 0
+    c_status = chat_config.get("chat_status") or "normal"
+
+    cached_pos = chat_config.get("last_cached_position", 0) or 0
+    if has_local_cache and cached_pos == 0:
+        file_pos = local_cache.get_last_cached_position_from_file(chat_id, chat_name)
+        if file_pos is not None:
+            cached_pos = file_pos
+        else:
+            cached_pos = last_pos
+    need_cache_backfill = is_local_cache_enabled and (not has_local_cache or cached_pos < last_pos) and (last_pos > 0)
+    is_dissolved_archived = (c_status == "dissolved_save" and (bool(chat_config.get("sync_completed")) or (synced > 0 and not need_cache_backfill)))
+
+    # 已解散且归档完毕的群聊，非强制刷新下免调飞书 API，直接返回已存统计
+    if not force and is_dissolved_archived:
+        latest_time_str = timestamp_to_datetime(latest_create_time, with_seconds=False) if latest_create_time else ""
+        return jsonify({
+            "ok": True,
+            "error": None,
+            "chat_status": c_status,
+            "chat_error": "dissolved_save",
+            "badge_text": "已解散·已归档",
+            "is_dissolved_archived": True,
+            "total": max(synced, last_pos),
+            "synced": synced,
+            "pending": 0,
+            "need_cache_backfill": False,
+            "has_cache": has_local_cache,
+            "local_cache": is_local_cache_enabled,
+            "latest_message_time": latest_create_time,
+            "latest_message_time_str": latest_time_str,
+        }), 200
 
     try:
         meta = client.get_chat_latest_meta(chat_id)
@@ -208,6 +250,8 @@ def api_chat_stats(chat_id):
 
         chat_err = check_feishu_chat_error(e)
         if chat_err:
+            if chat_err.get("type") == "dissolved":
+                models.update_chat_status(user["id"], chat_id, "dissolved_save")
             latest_time_str = timestamp_to_datetime(latest_create_time, with_seconds=False) if latest_create_time else ""
             return jsonify({
                 "ok": True,
@@ -232,19 +276,10 @@ def api_chat_stats(chat_id):
     pending = max(0, total - last_pos)
     latest_time_str = timestamp_to_datetime(latest_create_time, with_seconds=False) if latest_create_time else ""
 
-    chat_name = chat_config.get("chat_name") or chat_id
-    is_local_cache_enabled = bool(chat_config.get("local_cache", 0))
-    has_local_cache = local_cache.has_cache(chat_id, chat_name)
-    cached_pos = chat_config.get("last_cached_position", 0) or 0
-    if has_local_cache and cached_pos == 0:
-        file_pos = local_cache.get_last_cached_position_from_file(chat_id, chat_name)
-        if file_pos is not None:
-            cached_pos = file_pos
-        else:
-            cached_pos = last_pos
     need_cache_backfill = is_local_cache_enabled and (not has_local_cache or cached_pos < last_pos) and (last_pos > 0 or total > 0)
 
     return jsonify({
+        "ok": True,
         "total": total,
         "synced": synced,
         "pending": pending,
@@ -253,6 +288,8 @@ def api_chat_stats(chat_id):
         "local_cache": is_local_cache_enabled,
         "latest_message_time": latest_create_time,
         "latest_message_time_str": latest_time_str,
+        "chat_status": c_status,
+        "is_dissolved_archived": is_dissolved_archived,
     })
 
 @app.route("/api/chats/fetch_name", methods=["GET"])
@@ -368,22 +405,28 @@ def api_add_chat():
 
     chat_id = None
     resolved_feishu_name = ""
+    chat_status = "normal"
 
     # 解析 chat_id：兼容群聊全称、部分群聊名称、chat_id (oc_xxx)
     if raw_input.startswith("oc_"):
         chat_id = raw_input
+        cached_matches = models.search_user_chats_cache(user["id"], raw_input)
+        if cached_matches:
+            chat_status = cached_matches[0].get("chat_status") or "normal"
     else:
         # 尝试从用户缓存中检索
         matches = models.search_user_chats_cache(user["id"], raw_input)
         if len(matches) == 1:
             chat_id = matches[0]["chat_id"]
             resolved_feishu_name = matches[0]["chat_name"]
+            chat_status = matches[0].get("chat_status") or "normal"
         elif len(matches) > 1:
             # 优先检查是否存在完全一致的群名称
             exact_matches = [m for m in matches if m["chat_name"].strip() == raw_input]
             if len(exact_matches) == 1:
                 chat_id = exact_matches[0]["chat_id"]
                 resolved_feishu_name = exact_matches[0]["chat_name"]
+                chat_status = exact_matches[0].get("chat_status") or "normal"
             else:
                 names_preview = "、".join([f"「{m['chat_name']}」" for m in matches[:5]])
                 if len(matches) > 5:
@@ -405,10 +448,15 @@ def api_add_chat():
     feishu_name = resolved_feishu_name
     name_fetch_error = ""
     client = get_feishu_client()
-    if client and not feishu_name:
+    if client and (not feishu_name or chat_status == "normal"):
         try:
             chat_info = client.get_chat_info(chat_id)
-            feishu_name = (chat_info.get("name") or "").strip()
+            if isinstance(chat_info, dict):
+                if not feishu_name:
+                    feishu_name = (chat_info.get("name") or "").strip()
+                cs = chat_info.get("chat_status")
+                if cs and isinstance(cs, str):
+                    chat_status = cs
         except Exception as e:
             name_fetch_error = str(e)
             print(f"[add_chat] 自动获取群名失败 chat_id={chat_id}: {e}")
@@ -417,7 +465,7 @@ def api_add_chat():
     chat_name = custom_name or feishu_name or chat_id
 
     models.add_chat(user["id"], chat_id, chat_name, local_cache=1 if local_cache_opt else 0,
-                    feishu_name=feishu_name or None)
+                    feishu_name=feishu_name or None, chat_status=chat_status)
     result = {"ok": True, "chat_name": chat_name, "chat_id": chat_id, "local_cache": bool(local_cache_opt)}
     if name_fetch_error:
         # 获取失败原因可见，不再静默退化为 chat_id
@@ -749,7 +797,14 @@ def api_sync_all():
         target_set = set(target_ids)
         chats_to_process = [c for c in chats if c["chat_id"] in target_set]
     else:
-        chats_to_process = chats
+        # 未指定群聊时，默认排除已解散且历史归档完整的群聊（避免无谓检查与外部 API 报错）
+        chats_to_process = []
+        for c in chats:
+            c_status = c.get("chat_status") or "normal"
+            need_bf = bool(c.get("local_cache")) and (c.get("last_cached_position", 0) < c.get("last_synced_position", 0))
+            is_da = (c_status == "dissolved_save" and (bool(c.get("sync_completed")) or (c.get("record_count", 0) > 0 and not need_bf)))
+            if not is_da:
+                chats_to_process.append(c)
 
     if not chats_to_process:
         return jsonify({
@@ -1065,6 +1120,10 @@ def _run_sync(user_id, chat_id):
                 models.update_chat_feishu_name(user["id"], chat_id, fetched)
                 if not chat_name or chat_name == chat_id:
                     chat_name = fetched
+            if isinstance(chat_info, dict):
+                c_status = chat_info.get("chat_status")
+                if c_status and isinstance(c_status, str):
+                    models.update_chat_status(user["id"], chat_id, c_status)
         except Exception as e:
             print(f"[sync] 自动获取群名失败 chat_id={chat_id}: {e}")
         if not chat_name:
@@ -1103,6 +1162,7 @@ def _run_sync(user_id, chat_id):
                     if l_time:
                         models.update_chat_latest_message_time(user["id"], chat_id, l_time)
                 has_cache_now = local_cache.has_cache(chat_id, chat_name)
+                models.update_chat_sync_completed(user["id"], chat_id, 1)
                 _set_progress(chat_id, stage="done", running=False,
                               message=f"本地缓存补齐完成：已补全 {len(backfill_msgs)} 条历史消息至 Markdown 归档",
                               result={"ok": True, "new_count": 0, "backfill_count": len(backfill_msgs),
@@ -1110,6 +1170,7 @@ def _run_sync(user_id, chat_id):
                                       "total_records": chat_config.get("record_count", 0) or 0})
                 return
             else:
+                models.update_chat_sync_completed(user["id"], chat_id, 1)
                 _set_progress(chat_id, stage="done", running=False, message="没有新消息",
                               result={"ok": True, "new_count": 0, "message": "没有新消息",
                                       "has_cache": has_local_md, "local_cache": is_local_cache_enabled})
@@ -1383,6 +1444,7 @@ def _run_sync(user_id, chat_id):
         new_last_position = int(messages[-1].get("message_position") or 0)
         new_record_count = (chat_config.get("record_count", 0) or 0) + len(messages)
         models.update_chat_sync_status(user["id"], chat_id, new_last_position, new_record_count)
+        models.update_chat_sync_completed(user["id"], chat_id, 1)
         l_time = int(messages[-1].get("create_time") or 0)
         if l_time:
             models.update_chat_latest_message_time(user["id"], chat_id, l_time)
@@ -1713,20 +1775,30 @@ INDEX_PAGE = r"""
             display: flex;
             flex-direction: column;
             gap: 10px;
-            transition: border-color 0.2s, box-shadow 0.2s;
+            transition: border-color 0.2s, box-shadow 0.2s, padding 0.2s ease, gap 0.2s ease;
         }
         .chat-item:hover {
             border-color: #b3ccff;
             box-shadow: 0 4px 16px rgba(51,112,255,0.1);
+        }
+        .chat-item.collapsed {
+            padding: 11px 20px;
+            gap: 0;
+        }
+        .chat-item.collapsed .card-metrics,
+        .chat-item.collapsed .card-footer {
+            display: none !important;
         }
         .chat-item.status-pending { border-left-color: #ff7d00; }
         .chat-item.status-synced { border-left-color: #00b42a; }
         .chat-item.status-syncing { border-left-color: #3370ff; }
         .chat-item.status-error { border-left-color: #f53f3f; }
         .chat-item.status-exited { border-left-color: #ff7d00; }
+        .chat-item.status-dissolved_save,
+        .chat-item.status-dissolved { border-left-color: #8f959e; }
 
         /* 卡片头部：群名、状态Badge与核心操作（右对齐） */
-        .card-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        .card-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; cursor: pointer; user-select: none; }
         .card-title-group { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden; }
         .card-title-group .name { font-size: 15px; font-weight: 600; color: #1f2329; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px; }
         .btn-edit-name { cursor: pointer; font-size: 13px; opacity: 0.6; padding: 2px 4px; border-radius: 4px; transition: opacity 0.2s, background 0.2s; user-select: none; flex-shrink: 0; }
@@ -1741,6 +1813,13 @@ INDEX_PAGE = r"""
         .btn-sync:disabled { background: #c9cdd4; cursor: not-allowed; }
         .btn-sync.ready-pending { background: #ff7d00; }
         .btn-sync.ready-pending:hover { background: #e66e00; }
+        .btn-collapse { background: transparent; border: none; cursor: pointer; font-size: 14px; color: #8f959e; padding: 4px 6px; border-radius: 6px; transition: transform 0.2s, background 0.2s, color 0.2s; user-select: none; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
+        .btn-collapse:hover { background: #f2f3f5; color: #1f2329; }
+        .chat-item.collapsed .btn-collapse { transform: rotate(-90deg); }
+
+        .collapse-controls { display: inline-flex; gap: 6px; align-items: center; }
+        .btn-collapse-toggle { padding: 5px 12px; background: #f2f3f5; color: #4e5969; border: 1px solid #dee0e3; border-radius: 8px; font-size: 12px; cursor: pointer; transition: all 0.2s; white-space: nowrap; font-weight: 500; }
+        .btn-collapse-toggle:hover { background: #e5e6eb; color: #1f2329; border-color: #c9cdd4; }
 
         /* 卡片中部：关键指标条 */
         .card-metrics { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: #646a73; background: #f8f9fa; padding: 6px 12px; border-radius: 6px; }
@@ -1774,6 +1853,7 @@ INDEX_PAGE = r"""
         .badge-syncing { background: #e8f3ff; color: #3370ff; }
         .badge-error { background: #ffece8; color: #f53f3f; }
         .badge-exited { background: #fff7e8; color: #d46b08; border: 1px solid #ffd591; }
+        .badge-secondary, .badge-dissolved_save { background: #f2f3f5; color: #646a73; border: 1px solid #dee0e3; }
         .badge .dot-icon { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
         .badge-syncing .dot-icon { animation: pulse 1.2s infinite; }
         @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
@@ -1956,6 +2036,10 @@ INDEX_PAGE = r"""
                 <button type="button" class="btn-sync-all" id="btnSyncAll" onclick="syncAllChats()" title="一键启动所有已配置群聊的消息同步">
                     <span class="sync-icon">⚡</span> <span class="sync-text">全部开始同步</span>
                 </button>
+                <div class="collapse-controls">
+                    <button type="button" class="btn-collapse-toggle" onclick="setAllCollapse(true)" title="折叠所有群聊卡片">全部折叠</button>
+                    <button type="button" class="btn-collapse-toggle" onclick="setAllCollapse(false)" title="展开所有群聊卡片">全部展开</button>
+                </div>
                 <div class="search-box">
                     <span class="search-icon">🔍</span>
                     <input type="text" id="chatSearchInput" placeholder="搜索群聊名称或 ID..." oninput="filterChats()" />
@@ -1966,12 +2050,21 @@ INDEX_PAGE = r"""
         <div class="chat-list" id="chatList">
             {% if chats %}
                 {% for chat in chats %}
-                <div class="chat-item" id="chat-{{ chat.chat_id }}" data-chat-id="{{ chat.chat_id }}" data-latest-time="{{ chat.latest_message_time or 0 }}">
-                    <div class="card-header">
+                <div class="chat-item" id="chat-{{ chat.chat_id }}" 
+                     data-chat-id="{{ chat.chat_id }}" 
+                     data-chat-status="{{ chat.chat_status or 'normal' }}"
+                     data-dissolved-archived="{{ 'true' if chat.is_dissolved_archived else 'false' }}"
+                     data-synced="{{ chat.record_count or 0 }}"
+                     data-latest-time="{{ chat.latest_message_time or 0 }}">
+                    <div class="card-header" onclick="handleCardHeaderClick('{{ chat.chat_id }}', event)">
                         <div class="card-title-group">
                             <div class="name" id="name-{{ chat.chat_id }}" title="{{ chat.chat_name or chat.chat_id }}">{{ chat.chat_name or chat.chat_id }}</div>
                             <span class="btn-edit-name" onclick="openEditNameModal('{{ chat.chat_id }}', '{{ chat.chat_name or '' }}', '{{ chat.feishu_name or '' }}', event)" title="修改群聊名称">✏️</span>
+                            {% if chat.is_dissolved_archived %}
+                            <span class="badge badge-secondary" id="badge-{{ chat.chat_id }}" title="群聊已解散，历史消息已完整归档"><span class="dot-icon"></span><span class="badge-text">已解散·已归档</span></span>
+                            {% else %}
                             <span class="badge" id="badge-{{ chat.chat_id }}" style="display:none;"><span class="dot-icon"></span><span class="badge-text"></span></span>
+                            {% endif %}
                             {% if chat.feishu_name and chat.feishu_name != chat.chat_name %}
                             <span class="feishu-origin-tag feishu-tag" id="origin-tag-{{ chat.chat_id }}" title="飞书真实群名: {{ chat.feishu_name }}">原名: {{ chat.feishu_name }}</span>
                             {% else %}
@@ -1981,6 +2074,7 @@ INDEX_PAGE = r"""
                         <div class="card-primary-actions">
                             <a href="/cache/{{ chat.chat_id }}/view" target="_blank" class="btn-preview-tag" id="preview-btn-{{ chat.chat_id }}" {% if not chat.has_cache %}style="display:none;"{% endif %} title="点击在新标签页查看本地 Markdown 归档与附件">📑 查看归档</a>
                             <button class="btn-sync" onclick="syncChat('{{ chat.chat_id }}', this)">同步</button>
+                            <button type="button" class="btn-collapse" id="collapse-btn-{{ chat.chat_id }}" onclick="toggleCardCollapse('{{ chat.chat_id }}', event)" title="折叠/展开卡片">▾</button>
                         </div>
                     </div>
                     <div class="card-metrics">
@@ -1997,8 +2091,8 @@ INDEX_PAGE = r"""
                         <span class="metric-sep">·</span>
                         <div class="metric-item">
                             <span class="metric-label">进度:</span>
-                            <span class="metric-val stats" data-chat-id="{{ chat.chat_id }}">
-                                {% if chat.record_count %}已同步 {{ chat.record_count }} 条 · 查询中...{% else %}查询中...{% endif %}
+                            <span class="metric-val stats" data-chat-id="{{ chat.chat_id }}" data-record-count="{{ chat.record_count or 0 }}">
+                                {% if chat.is_dissolved_archived %}已同步 {{ chat.record_count or 0 }} 条（已归档）{% elif chat.record_count %}已同步 {{ chat.record_count }} 条 · 查询中...{% else %}查询中...{% endif %}
                             </span>
                         </div>
                     </div>
@@ -2104,17 +2198,22 @@ INDEX_PAGE = r"""
                 const iso = utcStr.includes('T') ? (utcStr.endsWith('Z') ? utcStr : utcStr + 'Z') : (utcStr.replace(' ', 'T') + 'Z');
                 const d = new Date(iso);
                 if (isNaN(d.getTime())) return '';
+                const currentYear = new Date().getFullYear();
+                const y = d.getFullYear();
                 const m = d.getMonth() + 1;
                 const day = d.getDate();
                 const hh = String(d.getHours()).padStart(2, '0');
                 const mm = String(d.getMinutes()).padStart(2, '0');
+                if (y !== currentYear) {
+                    return `${y}年${m}月${day}日 ${hh}:${mm}`;
+                }
                 return `${m}月${day}日 ${hh}:${mm}`;
             } catch(e) {
                 return '';
             }
         }
 
-        // 将毫秒级时间戳转换为浏览器本机时区展示
+        // 将毫秒级时间戳转换为浏览器本机时区展示（若跨年显示年份）
         function formatEpochToLocal(ms) {
             if (!ms) return '';
             try {
@@ -2123,14 +2222,117 @@ INDEX_PAGE = r"""
                 if (ts < 1e11) ts = ts * 1000;
                 const d = new Date(ts);
                 if (isNaN(d.getTime())) return '';
+                const currentYear = new Date().getFullYear();
+                const y = d.getFullYear();
                 const m = d.getMonth() + 1;
                 const day = d.getDate();
                 const hh = String(d.getHours()).padStart(2, '0');
                 const mm = String(d.getMinutes()).padStart(2, '0');
+                if (y !== currentYear) {
+                    return `${y}年${m}月${day}日 ${hh}:${mm}`;
+                }
                 return `${m}月${day}日 ${hh}:${mm}`;
             } catch(e) {
                 return '';
             }
+        }
+
+        // 完整时间格式化（带年份与秒），用于 hover title
+        function formatEpochToFull(ms) {
+            if (!ms) return '';
+            try {
+                let ts = parseInt(ms, 10);
+                if (isNaN(ts) || ts <= 0) return '';
+                if (ts < 1e11) ts = ts * 1000;
+                const d = new Date(ts);
+                if (isNaN(d.getTime())) return '';
+                const y = d.getFullYear();
+                const m = String(d.getMonth() + 1).padStart(2, '0');
+                const day = String(d.getDate()).padStart(2, '0');
+                const hh = String(d.getHours()).padStart(2, '0');
+                const mm = String(d.getMinutes()).padStart(2, '0');
+                const ss = String(d.getSeconds()).padStart(2, '0');
+                return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+            } catch(e) {
+                return '';
+            }
+        }
+
+        // ===== 卡片折叠与记忆状态管理 =====
+        const COLLAPSE_STORAGE_KEY = 'chatlogger_collapsed_chats';
+
+        function getCollapsedSet() {
+            try {
+                const raw = localStorage.getItem(COLLAPSE_STORAGE_KEY);
+                if (!raw) return new Set();
+                const arr = JSON.parse(raw);
+                return new Set(Array.isArray(arr) ? arr : []);
+            } catch(e) {
+                return new Set();
+            }
+        }
+
+        function saveCollapsedSet(setObj) {
+            try {
+                localStorage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify(Array.from(setObj)));
+            } catch(e) {}
+        }
+
+        function setCardCollapse(chatId, isCollapsed) {
+            const item = document.getElementById('chat-' + chatId);
+            if (!item) return;
+            const btn = document.getElementById('collapse-btn-' + chatId);
+            if (isCollapsed) {
+                item.classList.add('collapsed');
+                if (btn) btn.title = '展开卡片';
+            } else {
+                item.classList.remove('collapsed');
+                if (btn) btn.title = '折叠卡片';
+            }
+        }
+
+        function toggleCardCollapse(chatId, event) {
+            if (event) event.stopPropagation();
+            const item = document.getElementById('chat-' + chatId);
+            if (!item) return;
+            const isNowCollapsed = !item.classList.contains('collapsed');
+            setCardCollapse(chatId, isNowCollapsed);
+            const setObj = getCollapsedSet();
+            if (isNowCollapsed) {
+                setObj.add(chatId);
+            } else {
+                setObj.delete(chatId);
+            }
+            saveCollapsedSet(setObj);
+        }
+
+        function handleCardHeaderClick(chatId, event) {
+            if (event.target.closest('button, a, input, .btn-edit-name, .id-metric')) return;
+            toggleCardCollapse(chatId, event);
+        }
+
+        function setAllCollapse(shouldCollapse) {
+            const items = document.querySelectorAll('.chat-item');
+            const setObj = getCollapsedSet();
+            items.forEach(item => {
+                const cid = item.getAttribute('data-chat-id');
+                if (!cid) return;
+                setCardCollapse(cid, shouldCollapse);
+                if (shouldCollapse) {
+                    setObj.add(cid);
+                } else {
+                    setObj.delete(cid);
+                }
+            });
+            saveCollapsedSet(setObj);
+        }
+
+        function restoreCollapsedStates() {
+            const setObj = getCollapsedSet();
+            if (!setObj.size) return;
+            setObj.forEach(cid => {
+                setCardCollapse(cid, true);
+            });
         }
 
         // 点击复制群聊 ID 并弹出轻量提示
@@ -2313,7 +2515,14 @@ INDEX_PAGE = r"""
             try {
                 const resp = await fetch(url, { method: 'DELETE' });
                 const data = await resp.json();
-                if (data.ok) { location.reload(); }
+                if (data.ok) {
+                    const setObj = getCollapsedSet();
+                    if (setObj.has(chatId)) {
+                        setObj.delete(chatId);
+                        saveCollapsedSet(setObj);
+                    }
+                    location.reload();
+                }
                 else { showToast(data.error || '删除失败', 'error'); }
             } catch (e) {
                 showToast('网络错误', 'error');
@@ -2623,13 +2832,16 @@ INDEX_PAGE = r"""
             const item = document.getElementById('chat-' + chatId);
             if (!item) return;
             // 清除旧状态类
-            item.classList.remove('status-pending', 'status-synced', 'status-syncing', 'status-error');
-            item.classList.remove('status-pending', 'status-synced', 'status-syncing', 'status-error', 'status-exited');
+            item.classList.remove('status-pending', 'status-synced', 'status-syncing', 'status-error', 'status-exited', 'status-dissolved_save', 'status-dissolved');
             item.classList.add('status-' + status);
             // 更新徽章
             const badge = document.getElementById('badge-' + chatId);
             if (badge) {
-                badge.className = 'badge badge-' + status;
+                if (status === 'dissolved_save' || status === 'dissolved') {
+                    badge.className = 'badge badge-secondary';
+                } else {
+                    badge.className = 'badge badge-' + status;
+                }
                 const textEl = badge.querySelector('.badge-text');
                 if (textEl) textEl.textContent = badgeText || '';
                 badge.style.display = badgeText ? 'inline-flex' : 'none';
@@ -2678,13 +2890,17 @@ INDEX_PAGE = r"""
             const btn = document.getElementById('btnSyncAll');
             if (btn && btn.disabled) return;
 
-            // 智能过滤：跳过已处于「已同步满」（.status-synced）且不需要生成/补齐本地缓存的群聊
+            // 智能过滤：跳过已处于「已同步满」（.status-synced）且不需要生成/补齐本地缓存的群聊，以及已解散归档完毕的群聊
             const items = document.querySelectorAll('.chat-item');
             const toSyncIds = [];
             let alreadySyncedCount = 0;
             items.forEach(item => {
                 const cid = item.getAttribute('data-chat-id');
                 if (!cid) return;
+                if (item.dataset.dissolvedArchived === 'true') {
+                    alreadySyncedCount++;
+                    return;
+                }
                 const isFullySynced = item.classList.contains('status-synced') && !item.classList.contains('needs-cache');
                 if (isFullySynced) {
                     alreadySyncedCount++;
@@ -2761,6 +2977,9 @@ INDEX_PAGE = r"""
 
         // 页面加载后实时查询每个群的待同步条数与最新消息时间
         document.addEventListener('DOMContentLoaded', () => {
+            // 恢复卡片折叠记忆状态
+            restoreCollapsedStates();
+
             // 页面加载初期将服务端传过来的时间戳快速转成本地时间展示
             document.querySelectorAll('.chat-item').forEach(item => {
                 const cid = item.getAttribute('data-chat-id');
@@ -2770,6 +2989,7 @@ INDEX_PAGE = r"""
                     const formatted = formatEpochToLocal(t);
                     if (text && formatted) {
                         text.textContent = formatted;
+                        text.title = formatEpochToFull(t) || formatted;
                     }
                 }
             });
@@ -2778,6 +2998,20 @@ INDEX_PAGE = r"""
             const statTasks = statElements.map(async (el) => {
                 const chatId = el.dataset.chatId;
                 if (!chatId) return;
+
+                const item = document.getElementById('chat-' + chatId);
+                // 若为已解散且归档完毕的群聊，跳过页面加载时的自动远程 API 请求
+                if (item && item.dataset.dissolvedArchived === 'true') {
+                    const synced = item.dataset.synced || el.dataset.recordCount || '';
+                    if (synced) {
+                        el.textContent = '已同步 ' + synced + ' 条（已归档）';
+                    } else {
+                        el.textContent = '已归档';
+                    }
+                    updateChatStatus(chatId, 'dissolved_save', '已解散·已归档');
+                    return;
+                }
+
                 try {
                     const resp = await fetch('/api/chat_stats/' + chatId);
                     let data;
@@ -2788,12 +3022,33 @@ INDEX_PAGE = r"""
                         updateChatStatus(chatId, 'error', '查询异常');
                         return;
                     }
+                    if (data.is_dissolved_archived) {
+                        const synced = data.synced || 0;
+                        el.textContent = '已同步 ' + synced + ' 条（已归档）';
+                        updateChatStatus(chatId, 'dissolved_save', data.badge_text || '已解散·已归档');
+                        if (item) {
+                            item.dataset.dissolvedArchived = 'true';
+                            item.classList.remove('needs-cache');
+                        }
+                        if (data.latest_message_time || data.latest_message_time_str) {
+                            const wrap = document.getElementById('latest-time-wrap-' + chatId);
+                            const text = document.getElementById('latest-time-' + chatId);
+                            const sep = document.getElementById('latest-time-sep-' + chatId);
+                            const formatted = formatEpochToLocal(data.latest_message_time) || data.latest_message_time_str;
+                            if (wrap && text && formatted) {
+                                text.textContent = formatted;
+                                if (data.latest_message_time) text.title = formatEpochToFull(data.latest_message_time) || formatted;
+                                wrap.style.display = 'inline-flex';
+                                if (sep) sep.style.display = 'inline';
+                            }
+                        }
+                        return;
+                    }
                     if (data.chat_error) {
                         const badgeText = data.badge_text || '已退出群聊';
                         updateChatStatus(chatId, 'exited', badgeText);
                         const synced = data.synced || 0;
                         el.innerHTML = '已归档 ' + synced + ' 条 · <span style="color:#d46b08; font-weight:500;">⚠️ ' + badgeText + '</span>';
-                        const item = document.getElementById('chat-' + chatId);
                         if (item) {
                             item.classList.remove('needs-cache');
                             const btn = item.querySelector('.btn-sync');
@@ -2806,6 +3061,7 @@ INDEX_PAGE = r"""
                             const formatted = formatEpochToLocal(data.latest_message_time) || data.latest_message_time_str;
                             if (wrap && text && formatted) {
                                 text.textContent = formatted;
+                                if (data.latest_message_time) text.title = formatEpochToFull(data.latest_message_time) || formatted;
                                 wrap.style.display = 'inline-flex';
                                 if (sep) sep.style.display = 'inline';
                             }
@@ -2846,6 +3102,7 @@ INDEX_PAGE = r"""
                         const formatted = formatEpochToLocal(data.latest_message_time) || data.latest_message_time_str;
                         if (wrap && text && formatted) {
                             text.textContent = formatted;
+                            if (data.latest_message_time) text.title = formatEpochToFull(data.latest_message_time) || formatted;
                             wrap.style.display = 'inline-flex';
                         }
                         if (sep && formatted) sep.style.display = 'inline';
