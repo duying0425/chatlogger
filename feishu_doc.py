@@ -7,6 +7,7 @@
 import json
 import re
 import time
+from urllib.parse import unquote
 from config import Config
 
 # 飞书云文档链接：https://xxx.feishu.cn/docx/<token> 或 /wiki/<token>（旧版 /docs/<token>）
@@ -92,6 +93,9 @@ def _inline_elements_to_md(text_obj):
             # 链接样式：[文本](url)
             link = style.get("link") or {}
             url = link.get("url", "") if isinstance(link, dict) else ""
+            # docx 超链接 url 是 URL 编码的（https%3A%2F%2F...），需还原
+            if url and re.match(r"^https?%3A", url, re.IGNORECASE):
+                url = unquote(url)
             # 行内样式
             if style.get("inline_code"):
                 content = f"`{content}`"
@@ -190,7 +194,7 @@ class DocxConverter:
             if child.get("children") and child.get("block_type") in (12, 13, 17):
                 nested = self._render_children(child, indent + 1, counters)
                 if nested:
-                    line = (line or f"{pad}-") + "\n" + "\n".join(nested)
+                    line = (line or f"{'  ' * indent}-") + "\n" + "\n".join(nested)
             if line:  # None/"" 跳过（空块）
                 lines.append(line)
         return lines

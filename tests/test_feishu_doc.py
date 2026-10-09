@@ -271,6 +271,26 @@ class FeishuDocTestSuite(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("OldDoc001", failures[0][0])
 
+    def test_converter_encoded_link(self):
+        """docx 超链接 url 为 URL 编码，转换时还原"""
+        blocks = [
+            {"block_id": "root", "block_type": 1, "children": ["t1"]},
+            _text_block("t1", "root", "官网", style={"link": {"url": "https%3A%2F%2Fwww.example.com%2Fa%3Fb%3D1"}}),
+        ]
+        md = DocxConverter(blocks).convert()
+        self.assertEqual(md, "[官网](https://www.example.com/a?b=1)")
+
+    def test_converter_empty_list_item_with_children(self):
+        """空列表项带子项时不应抛 NameError（pad 未定义）"""
+        blocks = [
+            {"block_id": "root", "block_type": 1, "children": ["b1"]},
+            {"block_id": "b1", "parent_id": "root", "block_type": 12,
+             "bullet": {"elements": []}, "children": ["b2"]},
+            _text_block("b2", "b1", "子项", btype=12),
+        ]
+        md = DocxConverter(blocks).convert()
+        self.assertIn("子项", md)
+
     def test_build_doc_markdown(self):
         """快照头部包含标题、原文链接、缓存时间"""
         md = build_doc_markdown("标题", "https://feishu.cn/docx/Abc123", "正文")

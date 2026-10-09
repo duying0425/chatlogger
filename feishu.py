@@ -11,8 +11,8 @@ class SizeExceededError(Exception):
     pass
 
 
-# 飞书 API 错误码：限流 / 服务过载（可重试）
-RETRYABLE_API_CODES = {99991663, 99991664}
+# 飞书 API 错误码：限流 / 服务过载（可重试）；99991400 为 docx 等接口的频控（HTTP 400 返回）
+RETRYABLE_API_CODES = {99991663, 99991664, 99991400}
 # HTTP 状态码：可重试（限流 + 服务端错误）
 RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
 
