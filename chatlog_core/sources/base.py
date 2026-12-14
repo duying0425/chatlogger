@@ -49,6 +49,8 @@ class ReadBatch:
     reset: bool
     docs: list[DocInfo] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    complete: bool = True
+    """False when the source left a partly written message for later; the thread is read again next run."""
 
 
 @runtime_checkable

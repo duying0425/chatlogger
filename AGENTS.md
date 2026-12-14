@@ -30,6 +30,9 @@
 pip install -r requirements-mcp.txt pytest
 pytest tests/chatlog
 python -m chatlog_core index            # 增量索引（--rebuild 全量重建，--chat 只处理一个群）
+python -m chatlog_core stats             # 索引概况（每个群的条数、时间范围、是否开放）
+python -m chatlog_core search 关键词     # 管理员检索（--as ou_xxx 按某人的权限）
+python -m chatlog_core check            # 对账：索引条数与归档一致、抽样检索能命中（只输出数字）
 python -m chatlog_core expose list      # 白名单（on/off 开关某个群）
 python -m chatlog_core token create --user ou_xxx   # 个人令牌
 python -m chatlog_mcp stdio             # 本机 stdio
