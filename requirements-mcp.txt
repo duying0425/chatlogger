@@ -1,0 +1,3 @@
+# chatlog MCP service (chatlog_mcp). chatlog_core itself only needs the standard library.
+mcp>=2.3,<3
+uvicorn>=0.30
