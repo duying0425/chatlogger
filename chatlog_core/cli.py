@@ -14,6 +14,7 @@ import logging
 import random
 import re
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import asdict
 
@@ -208,6 +209,53 @@ def cmd_check(core: Core, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _expiry(value: str | None) -> int | None:
+    """``90d`` / ``12h`` / ``never`` → epoch seconds or ``None``."""
+    if value is None or value.lower() in ("never", "none", "0"):
+        return None
+    match = re.fullmatch(r"(\d+)\s*([dh])", value.strip().lower())
+    if not match:
+        raise CliError("--expires 写成 90d、12h 或 never")
+    seconds = int(match.group(1)) * (86400 if match.group(2) == "d" else 3600)
+    return int(time.time()) + seconds
+
+
+def cmd_token(core: Core, args: argparse.Namespace) -> int:
+    tz = core.settings.archive_tz
+    if args.action == "create":
+        if not args.user:
+            raise CliError("请用 --user 指定令牌代表的人（open_id）")
+        chats = None
+        if args.chats:
+            chats = [resolve_chat(core, v) for v in args.chats.split(",") if v.strip()]
+        name = core.directory.user_name(args.user)
+        if name is None:
+            print(f"注意：chatlogger 里没有 {args.user} 这个用户，令牌将看不到任何会话。", file=sys.stderr)
+        record, secret = core.state.create_token(
+            args.user, label=args.label or "", chats=chats, expires_at=_expiry(args.expires)
+        )
+        print(f"已创建令牌 #{record.id}（{name or args.user}）。下面的令牌只显示这一次，请妥善保存：")
+        print(secret)
+        return 0
+    if args.action == "list":
+        records = core.state.tokens(include_inactive=args.all)
+        if not records:
+            print("没有令牌")
+        for r in records:
+            expires = format_ms(r.expires_at * 1000, tz, seconds=False) if r.expires_at else "不过期"
+            used = format_ms(r.last_used_at * 1000, tz, seconds=False) if r.last_used_at else "未使用"
+            chats = "全部可见会话" if r.chats is None else "、".join(sorted(k.external_id for k in r.chats))
+            state = "已吊销" if r.revoked_at else ("已过期" if not r.active() else "有效")
+            print(f"  #{r.id} {state} {r.subject} {r.label or ''}  会话：{chats}  到期：{expires}  最近使用：{used}")
+        return 0
+    if args.token_id is None:
+        raise CliError("请写要吊销的令牌编号，例如 token revoke 3")
+    if not core.state.revoke_token(args.token_id):
+        raise CliError(f"没有有效的令牌 #{args.token_id}")
+    print(f"已吊销令牌 #{args.token_id}")
+    return 0
+
+
 # ----- parser -----
 
 
@@ -246,6 +294,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("chats", nargs="*", help="群 ID 或群名")
     p.add_argument("--note", help="备注，例如开放原因")
     p.set_defaults(func=cmd_expose)
+
+    p = sub.add_parser("token", help="个人访问令牌（HTTP 客户端用 Bearer 头携带）")
+    p.add_argument("action", choices=["create", "list", "revoke"])
+    p.add_argument("token_id", nargs="?", type=int, help="revoke 时的令牌编号")
+    p.add_argument("--user", help="create：令牌代表的人（open_id）")
+    p.add_argument("--chats", help="create：只允许这些会话（逗号分隔的群 ID 或群名）；不写则为此人可见的全部开放会话")
+    p.add_argument("--expires", default="90d", help="create：有效期，如 90d、12h、never（默认 90d）")
+    p.add_argument("--label", help="create：备注，如 Claude Code、Codex")
+    p.add_argument("--all", action="store_true", help="list：包含已吊销和已过期的")
+    p.set_defaults(func=cmd_token)
 
     p = sub.add_parser("check", help="对账：索引条数与归档一致，抽样检索能命中（只输出数字）")
     p.add_argument("--sample", type=int, default=50)

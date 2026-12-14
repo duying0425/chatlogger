@@ -17,6 +17,13 @@ _QUOTE = re.compile(r"^>\s?", re.M)
 _FENCE = re.compile(r"^```[^\n]*$", re.M)
 _INLINE_CODE = re.compile(r"`([^`\n]+)`")
 _BLANKS = re.compile(r"\n{3,}")
+_LOCAL_ATTACHMENT = re.compile(r"\[((?:📎|🎬) [^\]]+?)\]\(assets/[^)]*\)")
+DOC_URL = re.compile(
+    r"https?://[A-Za-z0-9.-]*(?:feishu\.cn|larksuite\.com|larkoffice\.com)/"
+    r"(?:docx|wiki|docs|sheets|base|mindnotes|file)/([A-Za-z0-9]{8,})[^\s)\]>\"'，。；）]*"
+)
+"""A Feishu/Lark cloud document link; group 1 is the document token."""
+_DOC_TOKEN = re.compile(r"^[A-Za-z0-9]{6,}$")
 _SPACES = re.compile(r"[ \t ]+")
 
 
@@ -46,6 +53,30 @@ def markdown_to_text(markdown: str) -> str:
     text = _QUOTE.sub("", text)
     lines = [_SPACES.sub(" ", line).strip() for line in text.split("\n")]
     return _BLANKS.sub("\n\n", "\n".join(lines)).strip()
+
+
+def display_markdown(markdown: str) -> str:
+    """A message body as handed to clients: the original Markdown minus archive internals.
+
+    Drops HTML comments and local snapshot links, turns local images and
+    attachments into plain labels (their paths mean nothing outside the archive)
+    and writes other links as ``text (url)`` so nothing renders as a clickable
+    instruction. Everything else is kept verbatim.
+    """
+    text = strip_comments(markdown)
+    text = _CACHED_DOC_LINK.sub("", text)
+    text = _IMAGE.sub(lambda m: "[图片]" if m.group(1) in ("", "图片") else f"[图片:{m.group(1)}]", text)
+    text = _LOCAL_ATTACHMENT.sub(r"[\1]", text)
+    text = _LINK.sub(lambda m: m.group(2) if m.group(1) in ("", m.group(2)) else f"{m.group(1)} ({m.group(2)})", text)
+    return _BLANKS.sub("\n\n", text).strip()
+
+
+def doc_token(value: str) -> str | None:
+    """The document token in a Feishu/Lark document URL, or ``value`` itself if it is a bare token."""
+    value = (value or "").strip()
+    if match := DOC_URL.search(value):
+        return match.group(1)
+    return value if _DOC_TOKEN.match(value) else None
 
 
 def search_terms(query: str) -> tuple[str, ...]:
@@ -174,6 +205,13 @@ def day_bounds(value: str, tz: tzinfo, *, now: datetime | None = None) -> tuple[
     start = to_ms(datetime.combine(day, time(), tzinfo=tz))
     end = to_ms(datetime.combine(day + timedelta(days=1), time(), tzinfo=tz))
     return day, start, end
+
+
+def iso_ms(ms: int | None, tz: tzinfo) -> str | None:
+    """ISO 8601 with offset, to the second, in ``tz``."""
+    if ms is None:
+        return None
+    return from_ms(ms, tz).isoformat(timespec="seconds")
 
 
 def utc_now_iso() -> str:

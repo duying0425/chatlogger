@@ -18,3 +18,4 @@ tests/
 .DS_Store
 Thumbs.db
 
+mcp-state/

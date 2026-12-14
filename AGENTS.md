@@ -35,6 +35,34 @@ python -m chatlog_core search 关键词     # 管理员检索（--as ou_xxx 按�
 python -m chatlog_core check            # 对账：索引条数与归档一致、抽样检索能命中（只输出数字）
 python -m chatlog_core expose list      # 白名单（on/off 开关某个群）
 python -m chatlog_core token create --user ou_xxx   # 个人令牌
-python -m chatlog_mcp stdio             # 本机 stdio
+python -m chatlog_core token list|revoke ID         # 查看、吊销令牌
+python -m chatlog_mcp stdio             # 本机 stdio（CHATLOG_LOCAL_OPEN_ID 指定以谁的身份查）
 python -m chatlog_mcp http              # Streamable HTTP，默认 127.0.0.1:5001/mcp
+uvicorn chatlog_mcp.app:app --port 5001 # 同上，由 uvicorn 直接加载
 ```
+
+## 接入客户端（个人令牌）
+
+令牌只在创建时显示一次，放在环境变量里，不写进配置文件或仓库。
+
+```bash
+# Claude Code
+claude mcp add --transport http chatlog https://<地址>/mcp --header "Authorization: Bearer $CHATLOG_TOKEN"
+```
+
+```toml
+# Codex：~/.codex/config.toml
+[mcp_servers.chatlog]
+url = "https://<地址>/mcp"
+bearer_token_env_var = "CHATLOG_TOKEN"
+```
+
+## 部署（样例，不随 chatlogger 自动启动）
+
+`Dockerfile.mcp` 只打包 `chatlog_core/`、`chatlog_mcp/`；`chatlog-mcp.compose.yml` 与 chatlogger 的 `docker-compose.yml` 放在同一目录，只读挂载 `cache/`、`data/`，索引、白名单、令牌和审计在 `./mcp-state`，端口只绑本机，由 HTTPS 反向代理对外，`CHATLOG_PUBLIC_URL` 填客户端访问的完整地址。
+
+## 结果约定
+
+- 工具结果的 `structuredContent` 放结构化数据（声明了 outputSchema）；`content` 放完整的可读文本（`chatlog_core/render.py`），聊天原文包在每次随机的 `<chat-text n="…">` 标记里，开头说明是资料不是指令。很多客户端只把 `content` 给模型，所以文本里不能只放摘要。
+- 未开放、不存在、别人的群一律返回同一句「找不到这个会话，或它没有对你开放」，不区分。
+- 正文按字数预算（`CHATLOG_MAX_CHARS`）分页，单条消息超过 `CHATLOG_MESSAGE_MAX_CHARS` 截断；翻页用 `next_cursor`，cursor 绑定查询条件，改了条件要从头查（每页条数可以变）。

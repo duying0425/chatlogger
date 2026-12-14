@@ -11,6 +11,8 @@ from chatlog_core.access import SCOPE_READ, Principal, WhitelistPolicy
 from chatlog_core.cli import main
 from chatlog_core.directory import ChatloggerDirectory
 from chatlog_core.model import ThreadKey
+from chatlog_core.runtime import Core
+from chatlog_core.settings import Settings
 from chatlog_core.state import TOKEN_PREFIX, AuditEntry, StateStore
 from tests.chatlog.archive import FIXTURE_CHAT, Chat, block, copy_fixture, make_chatlogger_db
 
@@ -143,3 +145,35 @@ def test_cli_check_detects_missing_messages(cli_env: Path, capsys: pytest.Captur
     capsys.readouterr()
     assert main(["check", "--sample", "3"]) == 1
     assert "数量不符 oc_new" in capsys.readouterr().out
+
+
+def test_cli_token_create_list_revoke(cli_env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    main(["index"])
+    capsys.readouterr()
+    assert main(["token", "create", "--user", "ou_alice", "--label", "Claude Code", "--chats", "星河测试群"]) == 0
+    out = capsys.readouterr().out
+    secret = out.strip().splitlines()[-1]
+    assert secret.startswith("clg_") and "#1" in out
+
+    core = Core.open(Settings.from_env())
+    try:
+        record = core.state.verify_token(secret)
+        assert record is not None and record.subject == "ou_alice"
+        assert record.chats == frozenset({ThreadKey("feishu", "oc_f1a2b3c4d5e6")})
+        assert record.expires_at and record.expires_at - time.time() > 89 * 86400
+    finally:
+        core.close()
+
+    assert main(["token", "list"]) == 0
+    listing = capsys.readouterr().out
+    assert "#1 有效 ou_alice Claude Code" in listing and secret not in listing
+
+    assert main(["token", "revoke", "1"]) == 0
+    capsys.readouterr()
+    assert main(["token", "list"]) == 0
+    assert "没有令牌" in capsys.readouterr().out
+    assert main(["token", "list", "--all"]) == 0
+    assert "已吊销" in capsys.readouterr().out
+    assert main(["token", "revoke", "1"]) == 2
+    assert main(["token", "create"]) == 2
+    assert main(["token", "create", "--user", "ou_alice", "--expires", "soon"]) == 2

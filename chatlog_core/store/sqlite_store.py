@@ -534,20 +534,19 @@ class SqliteMessageStore:
         limit: int,
         after: Position | None = None,
         newest_first: bool = False,
-        from_seq: int | None = None,
     ) -> list[StoredMessage]:
         cte, params = _scope_cte(scope, flt.thread)
         where = ["m.thread_id IN (SELECT id FROM scope)"]
-        if from_seq is not None:
-            extra, extra_params = _filter_sql(flt)
-            where += ["m.seq >= ?", *extra]
-            params += [from_seq, *extra_params]
-            sql = (
-                f"{cte}SELECT {_MESSAGE_COLUMNS} FROM messages m JOIN threads t ON t.id = m.thread_id"
-                f" WHERE {' AND '.join(where)} ORDER BY m.seq, m.id LIMIT ?"
-            )
-            return [_row_message(r) for r in self._connect().execute(sql, [*params, limit])]
         return self._ordered_messages(cte, params, where, flt, limit=limit, after=after, newest_first=newest_first)
+
+    def seek_seq(self, scope: ThreadScope, key: ThreadKey, seq: int) -> StoredMessage | None:
+        cte, params = _scope_cte(scope, key)
+        row = self._connect().execute(
+            f"{cte}SELECT {_MESSAGE_COLUMNS} FROM messages m JOIN threads t ON t.id = m.thread_id"
+            " WHERE m.thread_id IN (SELECT id FROM scope) AND m.seq >= ? ORDER BY m.seq, m.id LIMIT 1",
+            [*params, seq],
+        ).fetchone()
+        return _row_message(row) if row else None
 
     def _ordered_messages(
         self,

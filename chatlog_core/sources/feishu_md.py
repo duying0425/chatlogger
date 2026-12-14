@@ -53,7 +53,7 @@ from chatlog_core.model import (
     ThreadKey,
 )
 from chatlog_core.sources.base import ReadBatch, SourceThread
-from chatlog_core.text import markdown_to_text, strip_comments, to_ms
+from chatlog_core.text import DOC_URL, markdown_to_text, strip_comments, to_ms
 
 log = logging.getLogger(__name__)
 
@@ -75,10 +75,6 @@ _FILE_MISSING = re.compile(r"\[📎 ([^\]]+?) \(未下载或超出限制\)\]")
 _MEDIA = re.compile(r"\[🎬 ([^\]]+?)\]\(([^)\s]+)\)")
 _MEDIA_MISSING = re.compile(r"\[视频: ([^\]]+)\]")
 _CACHED_DOC = re.compile(r"\[📄缓存\]\((assets/docs/[^)]+?\.md)\)")
-_DOC_URL = re.compile(
-    r"https?://[A-Za-z0-9.-]*(?:feishu\.cn|larksuite\.com|larkoffice\.com)/"
-    r"(?:docx|wiki|docs|sheets|base|mindnotes|file)/([A-Za-z0-9]{8,})[^\s)\]>\"'，。；）]*"
-)
 _ONLY_IMAGE = re.compile(r"^!\[[^\]]*\]\([^)]*\)$")
 _SKIP_NOTE = re.compile(r"^> ⚠️ \*.*\*\s*$", re.M)
 """chatlogger's note about skipped attachments; ignored when inferring the kind."""
@@ -219,7 +215,7 @@ def _safe_size(root: Path, ref: str) -> int | None:
 
 def _doc_refs(body: str) -> tuple[DocRef, ...]:
     refs: dict[str, DocRef] = {}
-    for match in _DOC_URL.finditer(body):
+    for match in DOC_URL.finditer(body):
         token = match.group(1)
         refs.setdefault(token, DocRef(token=token, url=match.group(0)))
     for match in _CACHED_DOC.finditer(body):

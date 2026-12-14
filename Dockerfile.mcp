@@ -1,0 +1,31 @@
+# chatlog MCP：旁路的只读服务，与 chatlogger 本体分开构建和运行。
+# 构建：docker build -f Dockerfile.mcp -t chatlog-mcp:latest .
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai
+
+WORKDIR /app
+
+COPY requirements-mcp.txt .
+RUN pip install --no-cache-dir -r requirements-mcp.txt
+
+# 只复制 MCP 需要的代码；chatlogger 本体不进这个镜像
+COPY chatlog_core/ chatlog_core/
+COPY chatlog_mcp/ chatlog_mcp/
+
+# 索引和状态库放在 /state（可写卷）；归档只读挂载到 /archive
+ENV CHATLOG_CACHE_DIR=/archive/cache \
+    CHATLOG_SOURCE_DB=/archive/data/chatlogger.db \
+    CHATLOG_INDEX_DB=/state/chatlog_index.db \
+    CHATLOG_STATE_DB=/state/chatlog_state.db \
+    CHATLOG_HOST=0.0.0.0 \
+    CHATLOG_PORT=5001
+
+EXPOSE 5001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(urllib.request.urlopen('http://127.0.0.1:5001/healthz', timeout=4).status != 200)"
+
+CMD ["python", "-m", "chatlog_mcp", "http"]

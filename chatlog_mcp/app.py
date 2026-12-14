@@ -1,0 +1,137 @@
+"""Streamable HTTP application (``/mcp``) with bearer-token auth and background indexing.
+
+Run with ``python -m chatlog_mcp http`` or ``uvicorn chatlog_mcp.app:app --port 5001``
+(``app`` is created on first access, so importing this module reads no settings).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+from urllib.parse import urlsplit
+
+import anyio
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from chatlog_core import __version__
+from chatlog_core.access import SCOPE_READ
+from chatlog_core.runtime import Core
+from chatlog_core.service import ChatlogService
+from chatlog_core.settings import Settings
+from chatlog_mcp.auth import PersonalTokenVerifier, token_principal
+from chatlog_mcp.server import build_server
+
+log = logging.getLogger("chatlog_mcp")
+
+MCP_PATH = "/mcp"
+AUDIT_PURGE_SECONDS = 24 * 3600
+
+
+def allowed_hosts(settings: Settings) -> list[str]:
+    """Host header values accepted (DNS rebinding protection); a bare host also matches any port."""
+    hosts = {"127.0.0.1", "localhost", "[::1]", *settings.allowed_hosts}
+    if settings.public_url:
+        hosts.add(urlsplit(settings.public_url).netloc)
+    if settings.http_host not in ("0.0.0.0", "::", ""):
+        hosts.add(settings.http_host)
+    out: set[str] = set()
+    for host in hosts:
+        out.add(host)
+        if ":" not in host.rpartition("]")[2]:  # no port given
+            out.add(f"{host}:*")
+    return sorted(out)
+
+
+def allowed_origins(settings: Settings) -> list[str]:
+    """Browser origins accepted; non-browser clients (Claude Code, Codex) send no Origin header."""
+    origins = {"http://127.0.0.1:*", "http://localhost:*", "https://claude.ai", "https://claude.com"}
+    if settings.public_url:
+        parts = urlsplit(settings.public_url)
+        origins.add(f"{parts.scheme}://{parts.netloc}")
+    return sorted(origins)
+
+
+async def index_loop(core: Core, interval: float) -> None:
+    """Keep the index current while the server runs; prune the audit log daily."""
+    last_purge = 0.0
+    while True:
+        try:
+            stats = await anyio.to_thread.run_sync(core.indexer.update)
+            if stats.threads_changed or stats.threads_removed or stats.notes:
+                log.info(
+                    "index: %d chats changed, +%d ~%d -%d messages in %.2fs; %s",
+                    stats.threads_changed, stats.messages_added, stats.messages_updated,
+                    stats.messages_removed, stats.seconds, "; ".join(stats.notes) or "no notes",
+                )
+            now = anyio.current_time()
+            if now - last_purge >= AUDIT_PURGE_SECONDS:
+                removed = await anyio.to_thread.run_sync(
+                    lambda: core.state.purge_audit(older_than_days=core.settings.audit_retention_days)
+                )
+                last_purge = now
+                if removed:
+                    log.info("audit: removed %d entries older than %d days", removed, core.settings.audit_retention_days)
+        except Exception:
+            log.exception("background indexing failed; retrying in %.0fs", interval)
+        await anyio.sleep(interval)
+
+
+def create_app(settings: Settings | None = None, *, core: Core | None = None) -> Starlette:
+    """The HTTP application: ``/mcp`` (bearer auth) and ``/healthz`` (no auth, no data)."""
+    settings = settings or Settings.from_env()
+    core = core or Core.open(settings)
+    service = ChatlogService(core.store, core.policy, core.state, settings)
+    base_url = settings.public_url or f"http://{settings.http_host}:{settings.http_port}"
+    auth = AuthSettings(issuer_url=base_url, resource_server_url=None, required_scopes=[SCOPE_READ])
+    server = build_server(
+        service, token_principal, settings=settings, token_verifier=PersonalTokenVerifier(core.state), auth=auth
+    )
+
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok", "version": __version__})
+
+    app = server.streamable_http_app(
+        streamable_http_path=MCP_PATH,
+        json_response=True,
+        stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts(settings),
+            allowed_origins=allowed_origins(settings),
+        ),
+        host=settings.http_host,
+    )
+    session_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(starlette_app: Starlette) -> AsyncIterator[Any]:
+        async with session_lifespan(starlette_app) as state:
+            async with anyio.create_task_group() as tasks:
+                if settings.index_interval > 0:
+                    tasks.start_soon(index_loop, core, settings.index_interval)
+                try:
+                    yield state
+                finally:
+                    tasks.cancel_scope.cancel()
+        core.close()
+
+    app.router.lifespan_context = lifespan
+    app.state.core = core
+    app.state.service = service
+    return app
+
+
+def __getattr__(name: str) -> Any:
+    """``chatlog_mcp.app:app`` for ``uvicorn``: built from the environment on first access."""
+    if name == "app":
+        value = create_app()
+        globals()["app"] = value
+        return value
+    raise AttributeError(name)

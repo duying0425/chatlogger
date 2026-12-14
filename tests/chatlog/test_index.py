@@ -265,8 +265,11 @@ def test_keyset_pagination_and_neighbors(indexed: Env) -> None:
     target = indexed.store.message(ALL, key, "om_a003")
     earlier, later = indexed.store.neighbors(ALL, target, before=2, after=1)
     assert [m.msg_id for m in earlier] == ["om_a001", "om_a002"] and [m.msg_id for m in later] == ["om_a004"]
-    from_seq = indexed.store.messages(ALL, flt, limit=3, from_seq=105, newest_first=False)
-    assert [m.seq for m in from_seq] == [105, 106, 107]
+    start = indexed.store.seek_seq(ALL, key, 104)
+    assert start is not None and start.msg_id == "om_a004"
+    assert indexed.store.seek_seq(ALL, key, 999) is None
+    from_seq = indexed.store.messages(ALL, flt, limit=3, after=Position.before(start))
+    assert [m.seq for m in from_seq] == [104, 105, 106]
 
 
 def test_docs_are_indexed_and_searchable(indexed: Env) -> None:

@@ -58,7 +58,13 @@ class Position:
 
     @classmethod
     def of(cls, message: StoredMessage) -> Position:
+        """The position of ``message``: paging ``after`` it starts with the next one."""
         return cls(message.ts, message.ordinal, message.row_id)
+
+    @classmethod
+    def before(cls, message: StoredMessage) -> Position:
+        """A position just before ``message``: paging forward ``after`` it starts with ``message``."""
+        return cls(message.ts, message.ordinal, message.row_id - 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,9 +205,12 @@ class MessageStore(Protocol):
         limit: int,
         after: Position | None = None,
         newest_first: bool = False,
-        from_seq: int | None = None,
     ) -> list[StoredMessage]:
-        """Messages in time order (or ``seq`` order when ``from_seq`` is given)."""
+        """Messages in time order, after ``after`` when given (keyset paging)."""
+        ...
+
+    def seek_seq(self, scope: ThreadScope, key: ThreadKey, seq: int) -> StoredMessage | None:
+        """The first message of a thread whose position (``seq``) is at least ``seq``."""
         ...
 
     def message(self, scope: ThreadScope, key: ThreadKey, msg_id: str) -> StoredMessage | None:

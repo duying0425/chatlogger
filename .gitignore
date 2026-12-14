@@ -24,6 +24,7 @@ venv.bak/
 # Local Cache & Data
 cache/
 data/
+mcp-state/
 
 # Docker overrides
 docker-compose.override.yml

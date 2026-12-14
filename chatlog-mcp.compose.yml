@@ -1,0 +1,30 @@
+# chatlog MCP 的部署样例，和 chatlogger 的 docker-compose.yml 放在同一目录，单独启动：
+#   docker compose -f chatlog-mcp.compose.yml up -d --build
+# 归档（cache、data）只读挂载；索引、白名单、令牌和审计日志在 ./mcp-state。
+# 开放群和发令牌在容器里执行，例如：
+#   docker compose -f chatlog-mcp.compose.yml exec chatlog-mcp python -m chatlog_core expose list
+services:
+  chatlog-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    image: chatlog-mcp:latest
+    container_name: chatlog-mcp
+    restart: unless-stopped
+    user: "${CHATLOG_UID:-1000}:${CHATLOG_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    # 只监听本机，由反向代理（HTTPS）对外；不要直接暴露到公网
+    ports:
+      - "127.0.0.1:${CHATLOG_MCP_PORT:-5001}:5001"
+    environment:
+      # 客户端访问 MCP 的完整地址，如 https://chatlog.example.com/mcp（用于 Host 校验和之后的 OAuth）
+      CHATLOG_PUBLIC_URL: ${CHATLOG_PUBLIC_URL:-}
+      # 反向代理转发时带的其他 Host 值，逗号分隔
+      CHATLOG_ALLOWED_HOSTS: ${CHATLOG_ALLOWED_HOSTS:-}
+      CHATLOG_INDEX_INTERVAL: ${CHATLOG_INDEX_INTERVAL:-60}
+    volumes:
+      - ./cache:/archive/cache:ro
+      - ./data:/archive/data:ro
+      - ./mcp-state:/state

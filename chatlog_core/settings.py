@@ -93,8 +93,9 @@ class Settings:
     message_max_chars: int = 4_000
     """A single message longer than this is cut in tool results (read it via its resource)."""
     digest_max_days: int = 7
-    short_query_days: int = 90
-    """Search window applied when every term is too short for the full-text index and no range is given."""
+    short_query_days: int = 0
+    """Days of history searched when every term is too short for the full-text index and no chat or
+    time range is given; 0 searches everything (measured: about 50 ms over 50,000 messages)."""
     rate_per_minute: int = 60
     """Tool and resource calls allowed per caller per minute; 0 disables the limit."""
     audit_retention_days: int = 90
@@ -145,7 +146,7 @@ class Settings:
             snippet_chars=_int(env, "CHATLOG_SNIPPET_CHARS", 300, minimum=40),
             message_max_chars=_int(env, "CHATLOG_MESSAGE_MAX_CHARS", 4_000, minimum=200),
             digest_max_days=_int(env, "CHATLOG_DIGEST_MAX_DAYS", 7, minimum=1),
-            short_query_days=_int(env, "CHATLOG_SHORT_QUERY_DAYS", 90, minimum=1),
+            short_query_days=_int(env, "CHATLOG_SHORT_QUERY_DAYS", 0, minimum=0),
             rate_per_minute=_int(env, "CHATLOG_RATE_PER_MINUTE", 60),
             audit_retention_days=_int(env, "CHATLOG_AUDIT_RETENTION_DAYS", 90, minimum=1),
             http_host=env.get("CHATLOG_HOST", "").strip() or "127.0.0.1",
