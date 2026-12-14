@@ -114,8 +114,13 @@ class Settings:
 
     # --- OAuth resource server (stage 3) ---
     oauth_issuer: str | None = None
+    """Authorization server that signs OAuth access tokens (the pm-assist Hub), e.g.
+    ``https://pm.tmhcorps.cn/hub``. Setting it enables JWT verification and publishes
+    RFC 9728 protected-resource metadata; requires ``public_url``."""
     oauth_jwks_url: str | None = None
+    """Where the issuer publishes its public keys; defaults to ``{oauth_issuer}/oauth/jwks``."""
     oauth_audience: str | None = None
+    """Expected ``aud`` of access tokens (RFC 8707); defaults to ``public_url``."""
 
     @property
     def archive_tz(self) -> timezone:
@@ -130,6 +135,15 @@ class Settings:
         index_db = _path(env, "CHATLOG_INDEX_DB", default=REPO_ROOT / "data" / "chatlog_index.db")
         state_db = _path(env, "CHATLOG_STATE_DB", default=index_db.with_name("chatlog_state.db"))
         public_url = env.get("CHATLOG_PUBLIC_URL", "").strip() or None
+        oauth_issuer = env.get("CHATLOG_OAUTH_ISSUER", "").strip() or None
+        if oauth_issuer and not public_url:
+            raise SettingsError(
+                "CHATLOG_OAUTH_ISSUER requires CHATLOG_PUBLIC_URL"
+                " (the resource URL access tokens are issued for and served under)"
+            )
+        oauth_jwks_url = env.get("CHATLOG_OAUTH_JWKS_URL", "").strip() or None
+        if oauth_jwks_url is None and oauth_issuer:
+            oauth_jwks_url = oauth_issuer.rstrip("/") + "/oauth/jwks"
         settings = cls(
             cache_dir=cache_dir,
             source_db=source_db,
@@ -154,8 +168,8 @@ class Settings:
             public_url=public_url,
             allowed_hosts=_list(env, "CHATLOG_ALLOWED_HOSTS"),
             local_subject=env.get("CHATLOG_LOCAL_OPEN_ID", "").strip() or None,
-            oauth_issuer=env.get("CHATLOG_OAUTH_ISSUER", "").strip() or None,
-            oauth_jwks_url=env.get("CHATLOG_OAUTH_JWKS_URL", "").strip() or None,
+            oauth_issuer=oauth_issuer,
+            oauth_jwks_url=oauth_jwks_url,
             oauth_audience=env.get("CHATLOG_OAUTH_AUDIENCE", "").strip() or public_url,
         )
         if settings.search_default_limit > settings.search_max_limit:

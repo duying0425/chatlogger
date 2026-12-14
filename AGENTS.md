@@ -57,6 +57,19 @@ url = "https://<地址>/mcp"
 bearer_token_env_var = "CHATLOG_TOKEN"
 ```
 
+## OAuth（claude.ai 连接器）
+
+设 `CHATLOG_OAUTH_ISSUER`（pm-assist Hub 的 issuer，如 `https://pm.tmhcorps.cn/hub`）后，服务同时接受 Hub 签发的 OAuth 访问令牌（JWT，ES256，`typ: at+jwt`，scope `chatlog:read`）。必配：
+
+- `CHATLOG_PUBLIC_URL`：客户端访问的完整地址（如 `https://chatlog.example.com/mcp`），是令牌的 `aud` 和 OAuth 元数据里的 `resource`；
+- `CHATLOG_OAUTH_ISSUER`：授权服务器 issuer；
+- `CHATLOG_OAUTH_JWKS_URL`：可选，默认 `{issuer}/oauth/jwks`；
+- `CHATLOG_OAUTH_AUDIENCE`：可选，默认等于 `CHATLOG_PUBLIC_URL`。
+
+客户端（claude.ai 自定义连接器等）不需要预先知道授权服务器：未认证请求得到 401，`WWW-Authenticate` 里的 `resource_metadata` 指向本服务的受保护资源元数据（RFC 9728，`/.well-known/oauth-protected-resource/mcp`），其中 `authorization_servers` 列出 Hub，客户端据此走 RFC 8414 元数据完成登录。个人令牌不受影响，照常可用。
+
+Hub 的公钥缓存在内存里，5 分钟重取一次；令牌里的 `kid` 不认识时最多每分钟提前重取一次（防止伪造的 `kid` 让每个请求都去访问 Hub），重取失败时继续用已有的公钥。签名算法由公钥决定（ES256 或 RS256），不看令牌头里的 `alg`。
+
 ## 部署（样例，不随 chatlogger 自动启动）
 
 `Dockerfile.mcp` 只打包 `chatlog_core/`、`chatlog_mcp/`；`chatlog-mcp.compose.yml` 与 chatlogger 的 `docker-compose.yml` 放在同一目录，只读挂载 `cache/`、`data/`，索引、白名单、令牌和审计在 `./mcp-state`，端口只绑本机，由 HTTPS 反向代理对外，`CHATLOG_PUBLIC_URL` 填客户端访问的完整地址。

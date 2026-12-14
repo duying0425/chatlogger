@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
+from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
@@ -23,8 +24,15 @@ from chatlog_core import __version__
 from chatlog_core.access import SCOPE_READ
 from chatlog_core.runtime import Core
 from chatlog_core.service import ChatlogService
-from chatlog_core.settings import Settings
-from chatlog_mcp.auth import PersonalTokenVerifier, token_principal
+from chatlog_core.settings import Settings, SettingsError
+from chatlog_core.state import StateStore
+from chatlog_mcp.auth import (
+    CompositeTokenVerifier,
+    JwtTokenVerifier,
+    PersonalTokenVerifier,
+    SigningKeySource,
+    token_principal,
+)
 from chatlog_mcp.server import build_server
 
 log = logging.getLogger("chatlog_mcp")
@@ -82,16 +90,58 @@ async def index_loop(core: Core, interval: float) -> None:
         await anyio.sleep(interval)
 
 
-def create_app(settings: Settings | None = None, *, core: Core | None = None) -> Starlette:
-    """The HTTP application: ``/mcp`` (bearer auth) and ``/healthz`` (no auth, no data)."""
+def auth_stack(
+    settings: Settings, state: StateStore, *, jwks_client: SigningKeySource | None = None
+) -> tuple[TokenVerifier, AuthSettings]:
+    """The token verifier and auth settings for the HTTP server, from ``settings``.
+
+    With ``oauth_issuer`` set, OAuth access tokens from that authorization server are
+    accepted next to personal tokens, and the SDK publishes RFC 9728 protected-resource
+    metadata at ``/.well-known/oauth-protected-resource/mcp`` (derived from
+    ``resource_server_url``) and points 401s at it. ``validate_token_resource`` stays
+    off: the JWT verifier checks ``aud`` itself, and personal tokens carry no resource.
+    """
+    if not settings.oauth_issuer:
+        base_url = settings.public_url or f"http://{settings.http_host}:{settings.http_port}"
+        return (
+            PersonalTokenVerifier(state),
+            AuthSettings(issuer_url=base_url, resource_server_url=None, required_scopes=[SCOPE_READ]),
+        )
+    audience = settings.oauth_audience or settings.public_url
+    if not audience:
+        raise SettingsError("oauth_issuer is set but neither oauth_audience nor public_url is; set CHATLOG_PUBLIC_URL")
+    verifier = CompositeTokenVerifier([
+        PersonalTokenVerifier(state),
+        JwtTokenVerifier(
+            issuer=settings.oauth_issuer,
+            audience=audience,
+            jwks_url=settings.oauth_jwks_url,
+            jwks_client=jwks_client,
+        ),
+    ])
+    return (
+        verifier,
+        AuthSettings(
+            issuer_url=settings.oauth_issuer,
+            resource_server_url=settings.public_url,
+            required_scopes=[SCOPE_READ],
+            validate_token_resource=False,
+        ),
+    )
+
+
+def create_app(
+    settings: Settings | None = None, *, core: Core | None = None, jwks_client: SigningKeySource | None = None
+) -> Starlette:
+    """The HTTP application: ``/mcp`` (bearer auth) and ``/healthz`` (no auth, no data).
+
+    ``jwks_client`` overrides the JWKS source of the JWT verifier (tests inject one).
+    """
     settings = settings or Settings.from_env()
     core = core or Core.open(settings)
     service = ChatlogService(core.store, core.policy, core.state, settings)
-    base_url = settings.public_url or f"http://{settings.http_host}:{settings.http_port}"
-    auth = AuthSettings(issuer_url=base_url, resource_server_url=None, required_scopes=[SCOPE_READ])
-    server = build_server(
-        service, token_principal, settings=settings, token_verifier=PersonalTokenVerifier(core.state), auth=auth
-    )
+    token_verifier, auth = auth_stack(settings, core.state, jwks_client=jwks_client)
+    server = build_server(service, token_principal, settings=settings, token_verifier=token_verifier, auth=auth)
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:
