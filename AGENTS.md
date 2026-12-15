@@ -74,6 +74,14 @@ Hub 的公钥缓存在内存里，5 分钟重取一次；令牌里的 `kid` 不�
 
 `Dockerfile.mcp` 只打包 `chatlog_core/`、`chatlog_mcp/`；`chatlog-mcp.compose.yml` 与 chatlogger 的 `docker-compose.yml` 放在同一目录，只读挂载 `cache/`、`data/`，索引、白名单、令牌和审计在 `./mcp-state`，端口只绑本机，由 HTTPS 反向代理对外，`CHATLOG_PUBLIC_URL` 填客户端访问的完整地址。
 
+## 线上部署（2026-12-15 起）
+
+- 地址 `https://pm.tmhcorps.cn/chatlog/mcp`，由 pm-assist 的网关转发到容器 `chatlog-mcp`，不单独开端口；登录走 pm-assist Hub。
+- NAS 目录 `/volume2/docker/chatlog-mcp`（权限 700）：`compose.yaml`、`state/`（索引、白名单、令牌、审计）、`releases/<提交>/`（离线构建用的代码、锁定哈希的依赖和 `check.sh`）。只读挂载 chatlogger 的 `cache/`、`data/`，chatlogger 本体不受影响。
+- 当前镜像 `chatlog-mcp:a88d448`。新版本：组装 `releases/<提交>/`，跑 `check.sh`（构建、测试、用真实归档建临时索引对账），通过后改 `compose.yaml` 的镜像再 `docker-compose -p chatlog-mcp -f compose.yaml up -d`。
+- 开放群（默认全部关闭，由用户决定开哪些）：`docker exec chatlog-mcp python -m chatlog_core expose on 群名或ID --note 原因`，`expose off` 关闭，`expose list` 查看，立即生效。
+- `state/` 里的索引可以删掉重建；白名单、令牌和审计在 `chatlog_state.db`，不能重建。
+
 ## 结果约定
 
 - 工具结果的 `structuredContent` 放结构化数据（声明了 outputSchema）；`content` 放完整的可读文本（`chatlog_core/render.py`），聊天原文包在每次随机的 `<chat-text n="…">` 标记里，开头说明是资料不是指令。很多客户端只把 `content` 给模型，所以文本里不能只放摘要。
