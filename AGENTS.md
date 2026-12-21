@@ -34,27 +34,25 @@ python -m chatlog_core stats             # 索引概况（每个群的条数、�
 python -m chatlog_core search 关键词     # 管理员检索（--as ou_xxx 按某人的权限）
 python -m chatlog_core check            # 对账：索引条数与归档一致、抽样检索能命中（只输出数字）
 python -m chatlog_core expose list      # 白名单（on/off 开关某个群）
-python -m chatlog_core token create --user ou_xxx   # 个人令牌
-python -m chatlog_core token list|revoke ID         # 查看、吊销令牌
 python -m chatlog_mcp stdio             # 本机 stdio（CHATLOG_LOCAL_OPEN_ID 指定以谁的身份查）
 python -m chatlog_mcp http              # Streamable HTTP，默认 127.0.0.1:5001/mcp
 uvicorn chatlog_mcp.app:app --port 5001 # 同上，由 uvicorn 直接加载
 ```
 
-## 接入客户端（个人令牌）
+## 接入客户端（PM 助理个人密钥）
 
-令牌只在创建时显示一次，放在环境变量里，不写进配置文件或仓库。
+本服务不自己发令牌（原 `clg_` 个人令牌已取消，`tokens` 表由迁移 2 删除）。用户在 PM 助理网页右上角「个人密钥」生成 `pk_` 密钥，勾「聊天记录只读」；本服务把收到的 `pk_` 交给业务的 `/api/keys/check` 核对（`CHATLOG_KEY_CHECK_URL`、`CHATLOG_KEY_CHECK_SECRET` 必须同时配，后者与业务 `.env` 的 `KEY_CHECK_CLIENTS=chatlog-mcp:<同一把>` 一致），结果缓存 60 秒（拒绝的 10 秒），业务不通时一律拒绝。可见范围照旧：开放白名单 ∩ 这个人在 chatlogger 里的群。密钥放在环境变量里，不写进配置文件或仓库。
 
 ```bash
 # Claude Code
-claude mcp add --transport http chatlog https://<地址>/mcp --header "Authorization: Bearer $CHATLOG_TOKEN"
+claude mcp add --transport http chatlog https://<地址>/mcp --header "Authorization: Bearer $CHATLOG_KEY"
 ```
 
 ```toml
 # Codex：~/.codex/config.toml
 [mcp_servers.chatlog]
 url = "https://<地址>/mcp"
-bearer_token_env_var = "CHATLOG_TOKEN"
+bearer_token_env_var = "CHATLOG_KEY"
 ```
 
 ## OAuth（claude.ai 连接器）
@@ -66,7 +64,7 @@ bearer_token_env_var = "CHATLOG_TOKEN"
 - `CHATLOG_OAUTH_JWKS_URL`：可选，默认 `{issuer}/oauth/jwks`；
 - `CHATLOG_OAUTH_AUDIENCE`：可选，默认等于 `CHATLOG_PUBLIC_URL`。
 
-客户端（claude.ai 自定义连接器等）不需要预先知道授权服务器：未认证请求得到 401，`WWW-Authenticate` 里的 `resource_metadata` 指向本服务的受保护资源元数据（RFC 9728，`/.well-known/oauth-protected-resource/mcp`），其中 `authorization_servers` 列出 Hub，客户端据此走 RFC 8414 元数据完成登录。个人令牌不受影响，照常可用。
+客户端（claude.ai 自定义连接器等）不需要预先知道授权服务器：未认证请求得到 401，`WWW-Authenticate` 里的 `resource_metadata` 指向本服务的受保护资源元数据（RFC 9728，`/.well-known/oauth-protected-resource/mcp`），其中 `authorization_servers` 列出 Hub，客户端据此走 RFC 8414 元数据完成登录。PM 助理个人密钥（`pk_`）照常可用。
 
 Hub 的公钥缓存在内存里，5 分钟重取一次；令牌里的 `kid` 不认识时最多每分钟提前重取一次（防止伪造的 `kid` 让每个请求都去访问 Hub），重取失败时继续用已有的公钥。签名算法由公钥决定（ES256 或 RS256），不看令牌头里的 `alg`。
 

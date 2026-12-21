@@ -242,8 +242,8 @@ docker compose up -d
 
 ## 注意事项
 
-- `user_access_token` 有效期约 2 小时，服务会自动使用 `refresh_token` 刷新
-- `refresh_token` 有效期约 7 天，用户授权满 365 天后需重新登录授权
+- 飞书令牌由 pm-assist 的 Hub 按人保管（本库不存），用时向 Hub `/hub/api/feishu-token` 现取，进程内缓存到快过期；Hub 会给最近 30 天用过的人定时续期。Hub 说授权已失效时页面提示重新登录。需要在 Hub 的 `hub_config.json` 把 chatlogger 登记为 `"tokens": "hub"`
+- 网页登录经 Hub 单点登录：Hub 认得这个浏览器就直接进；本站登录保持 30 天（`SESSION_DAYS`），每次访问顺延；用户授权满 365 天后需重新登录授权
 - 首次同步某个群时会自动创建多维表格，后续同步为增量追加
 - 附件（图片/文件）会自动下载并上传到对应记录
 - 大文件（>100MB）可能下载超时
