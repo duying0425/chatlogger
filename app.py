@@ -5,6 +5,7 @@ import json
 import threading
 import traceback
 import sys
+from datetime import timedelta
 from flask import Flask, request, redirect, session, jsonify, render_template_string, make_response, send_file, abort
 
 # 确保在 Windows 控制台下输出 UTF-8，防止 GBK 终端乱码或 Emoji 导致 UnicodeEncodeError
@@ -28,6 +29,19 @@ from feishu_doc import cache_docs_for_messages, extract_doc_links
 
 app = Flask(__name__)
 app.secret_key = Config.SECRET_KEY
+app.permanent_session_lifetime = timedelta(days=Config.SESSION_DAYS)
+
+
+@app.before_request
+def _keep_login():
+    """已登录的会话存成带过期时间的 Cookie，关掉浏览器也不用重新登录。
+
+    Flask 默认的会话 Cookie 不带过期时间，浏览器一关就没了。持久会话每次请求都会
+    重新下发（SESSION_REFRESH_EACH_REQUEST），所以是「SESSION_DAYS 天没打开才过期」。
+    放在这里而不是登录回调里，已经登录的人下次打开页面也会自动换成持久的。
+    """
+    if "user_id" in session and not session.permanent:
+        session.permanent = True
 
 # 确保数据库初始化
 models.init_db()

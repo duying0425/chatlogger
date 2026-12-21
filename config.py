@@ -13,6 +13,8 @@ class Config:
 
     # ===== 应用配置 =====
     SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-to-a-random-secret-key")
+    # 网页登录保持多少天：关掉浏览器也不掉线，期间每打开一次就从那时起重新计算
+    SESSION_DAYS = int(os.environ.get("SESSION_DAYS", "30"))
     # 数据库文件路径
     DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "chatlogger.db"))
     # 本地缓存目录路径
