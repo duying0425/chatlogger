@@ -2,10 +2,13 @@ import os
 import re
 import time
 import json
+import hmac
+import secrets
 import threading
 import traceback
 import sys
 from datetime import timedelta
+from urllib.parse import urlencode
 from flask import Flask, request, redirect, session, jsonify, render_template_string, make_response, send_file, abort
 
 # 确保在 Windows 控制台下输出 UTF-8，防止 GBK 终端乱码或 Emoji 导致 UnicodeEncodeError
@@ -112,7 +115,11 @@ def timestamp_to_datetime(ts, with_seconds=True):
 def index():
     user = get_current_user()
     if not user:
-        resp = make_response(render_template_string(LOGIN_PAGE, auth_url=FeishuClient.get_authorize_url()))
+        # 未登录直接跳 Hub 授权（Hub 认得这个浏览器就无感回来）；刚点过「退出」
+        # （Hub 跳回 ?out=1）时显示登录页，不自动跳，避免退出后又被登回去
+        if request.args.get("out") != "1":
+            return redirect(_authorize_entry())
+        resp = make_response(render_template_string(LOGIN_PAGE, auth_url=_authorize_entry()))
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         return resp
 
@@ -132,8 +139,22 @@ def index():
 
 # ===== OAuth 路由 =====
 
+def _authorize_entry():
+    """生成带随机 state 的 Hub 授权地址；state 存进会话，回调时比对（防登录伪造）。"""
+    state = secrets.token_urlsafe(16)
+    session["oauth_state"] = state
+    return FeishuClient.get_authorize_url(state)
+
 @app.route("/auth/callback")
 def auth_callback():
+    # 登录必须带发起时存进会话的随机 state，不一致按伪造拒绝（此时不消耗它）
+    state = request.args.get("state", "")
+    expected = session.get("oauth_state", "")
+    if not state or not expected or not hmac.compare_digest(
+            state.encode("utf-8"), expected.encode("utf-8")):
+        return "登录状态校验失败，请重新登录", 400
+    session.pop("oauth_state", None)
+
     auth_code = request.args.get("auth_code")
     error = request.args.get("error")
 
@@ -172,7 +193,8 @@ def auth_callback():
 @app.route("/auth/logout")
 def logout():
     session.clear()
-    return redirect("/")
+    # 由 Hub 作废登录会话后跳回 logout_uri（/?out=1），首页据此显示登录页
+    return redirect(f"{Config.HUB_URL}/hub/logout?{urlencode({'client_id': Config.HUB_CLIENT_ID})}")
 
 # ===== API 路由 =====
 

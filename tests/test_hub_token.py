@@ -56,8 +56,11 @@ class HubTokenMigrationTest(unittest.TestCase):
         """登录回调：Hub 换回身份后数据库四列为空，session 已建立"""
         token_data = {"open_id": "ou_login_new", "name": "新登录", "access_token": "tok-from-hub"}
         client = app_module.app.test_client()
+        # 回调必须带发起登录时存进会话的随机 state
+        with client.session_transaction() as sess:
+            sess["oauth_state"] = "state-for-hub-token-test"
         with patch.object(FeishuClient, "exchange_code_for_token", return_value=token_data):
-            resp = client.get("/auth/callback?auth_code=abc")
+            resp = client.get("/auth/callback?auth_code=abc&state=state-for-hub-token-test")
         self.assertEqual(resp.status_code, 302)
         user = models.get_user(models.get_or_create_user("ou_login_new", "新登录")["id"])
         self.assertEqual(user["name"], "新登录")
