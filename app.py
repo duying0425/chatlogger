@@ -24,6 +24,7 @@ from feishu import (
     extract_resource_keys,
     SizeExceededError,
     check_feishu_chat_error,
+    ReloginRequired,
 )
 from feishu_doc import cache_docs_for_messages, extract_doc_links
 
@@ -78,17 +79,16 @@ def get_current_user():
         return None
     return models.get_user(user_id)
 
+def build_feishu_client(user):
+    """按用户的 open_id 构造 FeishuClient；会话内（get_feishu_client）和
+    后台同步线程（_run_sync）共用，取令牌统一走 feishu.get_user_access_token。"""
+    return FeishuClient(open_id=user["open_id"], user_id=user["id"])
+
 def get_feishu_client():
     user = get_current_user()
-    if not user or not user.get("access_token"):
+    if not user:
         return None
-    return FeishuClient(
-        access_token=user["access_token"],
-        refresh_token=user["refresh_token"],
-        token_expires_at=user["token_expires_at"],
-        refresh_expires_at=user["refresh_expires_at"],
-        user_id=user["id"],
-    )
+    return build_feishu_client(user)
 
 def timestamp_to_datetime(ts, with_seconds=True):
     """飞书消息的 create_time 是毫秒时间戳，转为 datetime 字符串"""
@@ -143,15 +143,12 @@ def auth_callback():
     if not auth_code:
         return "缺少授权码", 400
 
-    # 用跳板下发的一次性 auth_code 换取 token
+    # 用跳板下发的一次性 auth_code 换身份和可直接使用的访问令牌
     token_data = FeishuClient.exchange_code_for_token(auth_code)
     if "access_token" not in token_data:
         return f"获取 token 失败: {json.dumps(token_data, ensure_ascii=False)}", 500
 
     access_token = token_data["access_token"]
-    refresh_token = token_data["refresh_token"]
-    expires_in = token_data["expires_in"]
-    refresh_expires_in = token_data["refresh_token_expires_in"]
 
     # 用户信息由跳板在回调时一并获取返回；缺失时直连飞书兜底
     open_id = token_data.get("open_id", "")
@@ -165,9 +162,8 @@ def auth_callback():
     elif not name:
         name = open_id
 
-    # 存入数据库
+    # 令牌由 Hub 按人保管，本库不再保存；只登记用户身份
     user = models.get_or_create_user(open_id, name)
-    models.update_user_tokens(user["id"], access_token, refresh_token, expires_in, refresh_expires_in)
     models.update_user_name(user["id"], name)
 
     session["user_id"] = user["id"]
@@ -259,7 +255,7 @@ def api_chat_stats(chat_id):
     except Exception as e:
         err_str = str(e)
         # token 失效友好提示
-        if "20073" in err_str or "invalid_grant" in err_str or "Token 已过期且无法刷新" in err_str:
+        if isinstance(e, ReloginRequired):
             return jsonify({"error": "登录已失效，请重新登录"}), 401
 
         chat_err = check_feishu_chat_error(e)
@@ -1104,17 +1100,11 @@ def _run_sync(user_id, chat_id):
     """在后台线程中执行同步主流程，实时更新进度状态。"""
     # 在子线程中重新获取用户和 client（Flask session 在子线程不可用）
     user = models.get_user(user_id)
-    if not user or not user.get("access_token"):
+    if not user:
         _set_progress(chat_id, stage="error", running=False, error="Token 无效，请重新登录")
         return
 
-    client = FeishuClient(
-        access_token=user["access_token"],
-        refresh_token=user["refresh_token"],
-        token_expires_at=user["token_expires_at"],
-        refresh_expires_at=user["refresh_expires_at"],
-        user_id=user["id"],
-    )
+    client = build_feishu_client(user)
 
     try:
         chat_config = models.get_chat(user["id"], chat_id)
@@ -1490,18 +1480,14 @@ def _run_sync(user_id, chat_id):
 
     except Exception as e:
         print(f"[SYNC ERROR] {traceback.format_exc()}")
-        err_str = str(e)
         chat_err = check_feishu_chat_error(e)
         if chat_err:
             friendly = f"{chat_err['friendly_msg']}，无法同步新消息（已有本地归档不受影响）"
             error_type = chat_err["type"]
-        # token 失效友好提示：refresh_token 一次性被用掉 / 已过期
-        elif "20073" in err_str or "invalid_grant" in err_str:
+        # token 失效友好提示：Hub 说飞书授权已失效（409）
+        elif isinstance(e, ReloginRequired):
             friendly = "登录已失效，请重新登录后再同步"
             error_type = "auth_invalid"
-        elif "Token 已过期且无法刷新" in err_str:
-            friendly = "登录已过期，请重新登录后再同步"
-            error_type = "auth_expired"
         else:
             friendly = f"同步失败: {e}"
             error_type = "general_error"

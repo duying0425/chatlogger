@@ -17,13 +17,6 @@ class ChatExitedTestSuite(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.user = models.get_or_create_user("ou_exited_test_user_001", "退群测试用户")
-        models.update_user_tokens(
-            self.user["id"],
-            access_token="test_access_token",
-            refresh_token="test_refresh_token",
-            expires_in=7200,
-            refresh_expires_in=2592000,
-        )
 
     def test_check_feishu_chat_error_helper(self):
         """测试 check_feishu_chat_error 各种特征错误识别"""

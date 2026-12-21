@@ -16,14 +16,6 @@ class FetchNameTestSuite(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.user = models.get_or_create_user("ou_fetch_user_001", "拉取测试用户")
-        # 预设用户 token 避免 get_feishu_client 为空
-        models.update_user_tokens(
-            self.user["id"],
-            access_token="test_access_token",
-            refresh_token="test_refresh_token",
-            expires_in=7200,
-            refresh_expires_in=2592000,
-        )
 
     def test_unauthorized(self):
         """未登录时应返回 401"""

@@ -13,8 +13,6 @@ import models  # noqa: E402
 from config import Config  # noqa: E402
 from app import app  # noqa: E402
 
-DAY = 86400
-
 
 def _session_cookie(resp):
     for header in resp.headers.getlist("Set-Cookie"):
@@ -39,9 +37,8 @@ class SessionCookieTest(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
 
-    def _login(self, open_id, expires_in=7200, refresh_expires_in=7 * DAY):
+    def _login(self, open_id):
         user = models.get_or_create_user(open_id, "Cookie 测试")
-        models.update_user_tokens(user["id"], "test_access", "test_refresh", expires_in, refresh_expires_in)
         with self.client.session_transaction() as sess:
             sess["user_id"] = user["id"]
         return user

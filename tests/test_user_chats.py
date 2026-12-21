@@ -17,13 +17,6 @@ class UserChatsTestSuite(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.user = models.get_or_create_user("ou_user_chats_test_001", "群聊测试用户")
-        models.update_user_tokens(
-            self.user["id"],
-            access_token="test_access_token_123",
-            refresh_token="test_refresh_token_123",
-            expires_in=7200,
-            refresh_expires_in=2592000,
-        )
         # 清理可能存在的旧数据
         conn = models.get_db()
         conn.execute("DELETE FROM chats WHERE user_id = ?", (self.user["id"],))
@@ -97,11 +90,7 @@ class UserChatsTestSuite(unittest.TestCase):
     @patch.object(FeishuClient, "_api_get")
     def test_feishu_list_user_chats(self, mock_api_get):
         """测试 FeishuClient.list_user_chats 的分页与解散群过滤"""
-        client = FeishuClient(
-            access_token="tok", refresh_token="ref",
-            token_expires_at=9999999999, refresh_expires_at=9999999999,
-            user_id=self.user["id"]
-        )
+        client = FeishuClient(open_id=self.user["open_id"], user_id=self.user["id"])
 
         # 模拟两页返回：第一页有 has_more，第二页结束，其中包含一个已解散群
         # 模拟两页返回：包含正常群、彻底解散群 (dissolved)、解散并保留历史群 (dissolved_save)

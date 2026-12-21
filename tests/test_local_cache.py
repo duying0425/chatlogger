@@ -241,9 +241,6 @@ class LocalCacheTestSuite(unittest.TestCase):
         from unittest.mock import MagicMock, patch
         import app as app_module
 
-        # 设置用户 token
-        models.update_user_tokens(self.user["id"], "mock_access_token", "mock_refresh_token", 7200, 7200)
-
         mock_client = MagicMock()
         mock_client.get_chat_info.return_value = {"name": self.chat_name}
         mock_client.get_chat_members_safe.return_value = {"ou_user_a": "张三(架构师)", "ou_user_b": "李四(前端)"}
@@ -378,7 +375,7 @@ class LocalCacheTestSuite(unittest.TestCase):
         self.assertEqual(Config.MAX_ATTACHMENT_SIZE_MB, 20)
 
         # 模拟下载时超限（设置上限为 10MB，资源为 15MB）
-        client = FeishuClient("test_access", "test_refresh", 9999999999, 9999999999, user_id=self.user["id"])
+        client = FeishuClient(open_id="ou_test123", user_id=self.user["id"])
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.headers = {"Content-Length": str(15 * 1024 * 1024)}

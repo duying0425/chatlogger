@@ -13,7 +13,8 @@ def init_db():
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=30000")
 
-    # 用户表：存储 OAuth token
+    # 用户表：open_id/name 之外的凭证列已不使用——飞书令牌由 Hub 按人保管，
+    # 本库不存。SQLite 删列麻烦且回退旧版时还在，列先保留。
     c.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -26,6 +27,15 @@ def init_db():
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
+    """)
+
+    # 迁移：清空旧版存的本用户令牌（幂等；登录后不再写入这些列）
+    c.execute("""
+        UPDATE users SET
+            access_token = NULL, refresh_token = NULL,
+            token_expires_at = NULL, refresh_expires_at = NULL
+        WHERE access_token IS NOT NULL OR refresh_token IS NOT NULL
+           OR token_expires_at IS NOT NULL OR refresh_expires_at IS NOT NULL
     """)
 
     # 群聊配置表：chat_id ↔ 多维表格映射
@@ -148,27 +158,6 @@ def get_or_create_user(open_id, name):
     user_id = c.lastrowid
     conn.close()
     return {"id": user_id, "open_id": open_id, "name": name}
-
-def update_user_tokens(user_id, access_token, refresh_token, expires_in, refresh_expires_in):
-    import time
-    conn = get_db()
-    conn.execute("""
-        UPDATE users SET
-            access_token = ?,
-            refresh_token = ?,
-            token_expires_at = ?,
-            refresh_expires_at = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (
-        access_token,
-        refresh_token,
-        time.time() + expires_in,
-        time.time() + refresh_expires_in,
-        user_id
-    ))
-    conn.commit()
-    conn.close()
 
 def get_user(user_id):
     conn = get_db()

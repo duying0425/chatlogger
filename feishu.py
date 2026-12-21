@@ -16,9 +16,58 @@ RETRYABLE_API_CODES = {99991663, 99991664, 99991400}
 # HTTP 状态码：可重试（限流 + 服务端错误）
 RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
 
-# 全局 token 刷新锁：飞书 refresh_token 一次性，
-# 并发刷新会导致后续请求报 20073（refresh token has been used）
-_token_refresh_lock = threading.Lock()
+# 访问令牌离过期不到这个秒数就重新向 Hub 取
+_TOKEN_FETCH_MARGIN = 300
+
+
+class ReloginRequired(Exception):
+    """Hub 上这个人的飞书授权已失效（409），需要重新登录。"""
+    pass
+
+
+# 进程内按 open_id 缓存访问令牌；同一 open_id 并发取令牌只发一个请求
+_token_cache = {}          # open_id -> {"access_token": str, "expires_at": float}
+_token_fetch_locks = {}    # open_id -> threading.Lock
+_token_fetch_locks_guard = threading.Lock()
+
+
+def _token_fetch_lock(open_id):
+    with _token_fetch_locks_guard:
+        return _token_fetch_locks.setdefault(open_id, threading.Lock())
+
+
+def _fetch_feishu_token(open_id):
+    """向 Hub 现取这个人当下有效的访问令牌（不含刷新令牌，刷新由 Hub 管）。"""
+    resp = requests.post(f"{Config.HUB_URL}/hub/api/feishu-token", json={
+        "client_id": Config.HUB_CLIENT_ID,
+        "client_secret": Config.HUB_CLIENT_SECRET,
+        "open_id": open_id,
+    }, timeout=15)
+    if resp.status_code == 409:
+        raise ReloginRequired("飞书授权已失效，请重新登录")
+    data = resp.json()
+    if resp.status_code != 200 or "access_token" not in data:
+        raise Exception(f"获取飞书 token 失败: {data}")
+    return data
+
+
+def get_user_access_token(open_id):
+    """取这个人的访问令牌：进程内缓存，快过期（300 秒内）或没有时向 Hub 现取。
+    全部取令牌逻辑只有这一处。"""
+    cached = _token_cache.get(open_id)
+    if cached and time.time() < cached["expires_at"] - _TOKEN_FETCH_MARGIN:
+        return cached["access_token"]
+    with _token_fetch_lock(open_id):
+        # 双重检查：拿到锁之前可能已有线程取到新令牌
+        cached = _token_cache.get(open_id)
+        if cached and time.time() < cached["expires_at"] - _TOKEN_FETCH_MARGIN:
+            return cached["access_token"]
+        data = _fetch_feishu_token(open_id)
+        _token_cache[open_id] = {
+            "access_token": data["access_token"],
+            "expires_at": time.time() + data.get("expires_in", 0),
+        }
+        return data["access_token"]
 
 
 def _request_with_retry(request_fn, parse_json=True, max_retries=3):
@@ -71,64 +120,16 @@ def _request_with_retry(request_fn, parse_json=True, max_retries=3):
 
 
 class FeishuClient:
-    """飞书 OpenAPI 客户端，使用 user_access_token 调用"""
+    """飞书 OpenAPI 客户端，使用 user_access_token 调用。
+    访问令牌经模块级 get_user_access_token(open_id) 向 Hub 现取并缓存，
+    本类不再持有刷新令牌。"""
 
-    def __init__(self, access_token, refresh_token, token_expires_at, refresh_expires_at, user_id):
-        self.access_token = access_token
-        self.refresh_token = refresh_token
-        self.token_expires_at = token_expires_at
-        self.refresh_expires_at = refresh_expires_at
+    def __init__(self, open_id, user_id=None):
+        self.open_id = open_id
         self.user_id = user_id
 
-    def _ensure_token(self):
-        """检查 token 是否快过期，如果是则自动刷新"""
-        if time.time() < self.token_expires_at - 300:
-            return  # 还有5分钟以上，不需要刷新
-        if not self.refresh_token or time.time() > self.refresh_expires_at:
-            raise Exception("Token 已过期且无法刷新，请重新授权")
-        self._refresh_access_token()
-
-    def _refresh_access_token(self):
-        """经认证跳板刷新 user_access_token。
-        refresh_token 一次性，并发刷新会互相覆盖导致 20073 错误，
-        用全局锁串行化。同一进程内多个线程同时触发刷新时，
-        第一个完成后，后续线程检测 token 已更新就跳过。"""
-        # 双重检查：拿到锁之前可能已有线程刷新成功
-        if time.time() < self.token_expires_at - 300:
-            return
-        with _token_refresh_lock:
-            # 再次检查：拿到锁后可能已被其他线程刷新
-            if time.time() < self.token_expires_at - 300:
-                return
-            resp = requests.post(f"{Config.HUB_URL}/hub/api/refresh", json={
-                "client_id": Config.HUB_CLIENT_ID,
-                "client_secret": Config.HUB_CLIENT_SECRET,
-                "refresh_token": self.refresh_token,
-            }, timeout=15)
-            data = resp.json()
-            if resp.status_code != 200 or "access_token" not in data:
-                # 错误体形如 {"detail":{"code":20073,"msg":"..."}}，
-                # 保留 code 字符串使上层 "20073" 检测仍可触发重新登录提示
-                raise Exception(f"刷新 token 失败: {data}")
-
-            self.access_token = data["access_token"]
-            self.refresh_token = data["refresh_token"]
-            self.token_expires_at = time.time() + data["expires_in"]
-            self.refresh_expires_at = time.time() + data["refresh_token_expires_in"]
-
-            # 持久化新 token
-            import models
-            models.update_user_tokens(
-                self.user_id,
-                self.access_token,
-                self.refresh_token,
-                data["expires_in"],
-                data["refresh_token_expires_in"],
-            )
-
     def _headers(self):
-        self._ensure_token()
-        return {"Authorization": f"Bearer {self.access_token}"}
+        return {"Authorization": f"Bearer {get_user_access_token(self.open_id)}"}
 
     def _api_get(self, path, params=None):
         url = f"{Config.API_BASE}{path}"

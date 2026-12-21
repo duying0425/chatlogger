@@ -16,13 +16,6 @@ class DissolvedAndCollapseTestSuite(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.user = models.get_or_create_user("ou_dissolved_user_001", "解散测试用户")
-        models.update_user_tokens(
-            self.user["id"],
-            access_token="test_access_token",
-            refresh_token="test_refresh_token",
-            expires_in=7200,
-            refresh_expires_in=2592000,
-        )
 
     def test_01_models_chat_status_and_sync_completed(self):
         """测试 models 中 chat_status 与 sync_completed 字段的增删改查"""
