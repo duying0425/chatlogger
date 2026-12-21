@@ -1,5 +1,4 @@
-"""StateStore (whitelist, tokens, audit) and the operator CLI."""
-
+"""StateStore (whitelist, audit) and the operator CLI."""
 from __future__ import annotations
 
 import time
@@ -7,13 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from chatlog_core.access import SCOPE_READ, Principal, WhitelistPolicy
+from chatlog_core.access import Principal, WhitelistPolicy
 from chatlog_core.cli import main
 from chatlog_core.directory import ChatloggerDirectory
 from chatlog_core.model import ThreadKey
-from chatlog_core.runtime import Core
-from chatlog_core.settings import Settings
-from chatlog_core.state import TOKEN_PREFIX, AuditEntry, StateStore
+from chatlog_core.state import AuditEntry, StateStore
 from tests.chatlog.archive import FIXTURE_CHAT, Chat, block, copy_fixture, make_chatlogger_db
 
 A = ThreadKey("feishu", "oc_a")
@@ -42,25 +39,6 @@ def test_expose_and_close_keep_history(state: StateStore) -> None:
     assert {e.key: e for e in state.exposure()}[A].note == "项目群", "note survives when not given"
 
 
-def test_tokens_are_hashed_and_verifiable(state: StateStore, tmp_path: Path) -> None:
-    record, secret = state.create_token("ou_alice", label="Claude Code", chats=[A])
-    assert secret.startswith(TOKEN_PREFIX)
-    assert secret.encode() not in (tmp_path / "state.db").read_bytes()
-    found = state.verify_token(secret)
-    assert found is not None and found.subject == "ou_alice" and found.chats == {A}
-    assert found.scopes == {SCOPE_READ} and found.last_used_at is not None
-    assert state.verify_token(secret + "x") is None
-    assert state.verify_token("eyJhbGciOi.not.a.pat") is None
-    assert state.revoke_token(record.id) and not state.revoke_token(record.id)
-    assert state.verify_token(secret) is None
-    assert state.tokens() == [] and len(state.tokens(include_inactive=True)) == 1
-
-
-def test_expired_token_is_rejected(state: StateStore) -> None:
-    _, secret = state.create_token("ou_alice", expires_at=int(time.time()) - 1)
-    assert state.verify_token(secret) is None
-
-
 def test_audit_log_and_purge(state: StateStore) -> None:
     state.audit(AuditEntry("ou_alice", "codex", "search_messages", {"query": "接口"}, ("feishu:oc_a",), 3))
     state.audit(AuditEntry("ou_alice", "codex", "list_chats", {}, ts=int((time.time() - 200 * 86400) * 1000)))
@@ -69,7 +47,7 @@ def test_audit_log_and_purge(state: StateStore) -> None:
     assert state.purge_audit(older_than_days=90) == 1 and len(state.recent_audit()) == 1
 
 
-def test_policy_combines_whitelist_user_and_token(state: StateStore, tmp_path: Path) -> None:
+def test_policy_combines_whitelist_and_user(state: StateStore, tmp_path: Path) -> None:
     db = make_chatlogger_db(
         tmp_path / "chatlogger.db",
         [("ou_alice", "爱丽丝", "oc_a", "甲群", "normal"), ("ou_alice", "爱丽丝", "oc_b", "乙群", "normal")],
@@ -81,10 +59,38 @@ def test_policy_combines_whitelist_user_and_token(state: StateStore, tmp_path: P
     state.set_exposure(ThreadKey("feishu", "oc_c"), True)
     assert policy.scope(alice, include_dissolved=False).keys == {A}, "only chats alice configured"
     assert policy.scope(Principal("ou_bob", "test"), include_dissolved=False).is_empty
-    limited = Principal("ou_alice", "test", chats=frozenset({B}))
-    assert policy.scope(limited, include_dissolved=False).is_empty, "token limited to an unexposed chat"
     operator = Principal("local", "stdio", operator=True)
     assert policy.scope(operator, include_dissolved=False).keys == {A, ThreadKey("feishu", "oc_c")}
+
+
+def test_tokens_table_dropped_by_migration(tmp_path: Path) -> None:
+    """v1 数据库带 tokens 表：升级到 v2 后表被删掉。"""
+    import sqlite3
+
+    path = tmp_path / "old-state.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '1');"
+        "CREATE TABLE exposure (channel TEXT NOT NULL, external_id TEXT NOT NULL, exposed INTEGER NOT NULL,"
+        " note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, updated_by TEXT NOT NULL DEFAULT '',"
+        " PRIMARY KEY (channel, external_id));"
+        "CREATE TABLE tokens (id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, subject TEXT NOT NULL,"
+        " label TEXT NOT NULL DEFAULT '', chats TEXT, scopes TEXT NOT NULL, created_at TEXT NOT NULL,"
+        " expires_at INTEGER, revoked_at TEXT, last_used_at INTEGER);"
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, subject TEXT NOT NULL,"
+        " client TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, args TEXT NOT NULL DEFAULT '{}',"
+        " threads TEXT NOT NULL DEFAULT '[]', result_count INTEGER NOT NULL DEFAULT 0,"
+        " status TEXT NOT NULL DEFAULT 'ok', duration_ms INTEGER NOT NULL DEFAULT 0);"
+    )
+    conn.commit()
+    conn.close()
+
+    store = StateStore(path)
+    names = {row[0] for row in store._connect().execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "tokens" not in names
+    assert {"exposure", "audit_log", "meta"} <= names
+    store.close()
 
 
 # ----- CLI -----
@@ -147,33 +153,10 @@ def test_cli_check_detects_missing_messages(cli_env: Path, capsys: pytest.Captur
     assert "数量不符 oc_new" in capsys.readouterr().out
 
 
-def test_cli_token_create_list_revoke(cli_env: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    main(["index"])
-    capsys.readouterr()
-    assert main(["token", "create", "--user", "ou_alice", "--label", "Claude Code", "--chats", "星河测试群"]) == 0
-    out = capsys.readouterr().out
-    secret = out.strip().splitlines()[-1]
-    assert secret.startswith("clg_") and "#1" in out
-
-    core = Core.open(Settings.from_env())
-    try:
-        record = core.state.verify_token(secret)
-        assert record is not None and record.subject == "ou_alice"
-        assert record.chats == frozenset({ThreadKey("feishu", "oc_f1a2b3c4d5e6")})
-        assert record.expires_at and record.expires_at - time.time() > 89 * 86400
-    finally:
-        core.close()
-
-    assert main(["token", "list"]) == 0
-    listing = capsys.readouterr().out
-    assert "#1 有效 ou_alice Claude Code" in listing and secret not in listing
-
-    assert main(["token", "revoke", "1"]) == 0
-    capsys.readouterr()
-    assert main(["token", "list"]) == 0
-    assert "没有令牌" in capsys.readouterr().out
-    assert main(["token", "list", "--all"]) == 0
-    assert "已吊销" in capsys.readouterr().out
-    assert main(["token", "revoke", "1"]) == 2
-    assert main(["token", "create"]) == 2
-    assert main(["token", "create", "--user", "ou_alice", "--expires", "soon"]) == 2
+def test_cli_token_removed_with_hint(cli_env: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """token 子命令没了：给一句可照做的提示。"""
+    for argv in (["token"], ["token", "create", "--user", "ou_alice"], ["token", "list"], ["token", "revoke", "1"]):
+        assert main(argv) == 2, argv
+        out = capsys.readouterr()
+        assert "个人令牌已取消" in out.out
+        assert "PM 助理" in out.out and "聊天记录只读" in out.out

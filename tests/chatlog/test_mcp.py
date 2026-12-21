@@ -10,10 +10,10 @@ import pytest
 from mcp import Client
 
 from chatlog_core.access import Principal
-from chatlog_core.model import ThreadKey
 from chatlog_mcp.app import allowed_hosts, create_app
 from chatlog_mcp.server import build_server
 from tests.chatlog.archive import ALICE, BOB, FIXTURE_CHAT, INJECTION, OTHER_CHAT, SECRET_CHAT, Chat, block
+from tests.chatlog.check_service import FakeCheckService
 from tests.chatlog.http_support import HEADERS, INIT, _free_port, call_with_token, serving
 
 TOOLS = ["list_chats", "search_messages", "read_messages", "chat_digest", "get_doc_snapshot"]
@@ -150,56 +150,59 @@ def test_resources_of_others_are_not_found(world):
 
 
 @pytest.mark.env(CHATLOG_INDEX_INTERVAL="0.2")
-def test_http_requires_valid_token_and_scopes_by_token(world):
+def test_http_requires_valid_pm_key_and_scopes_by_person(world):
     settings, core, _ = world
     port = _free_port()
     from dataclasses import replace
 
     settings = replace(settings, http_port=port)
-    _, alice_token = core.state.create_token(ALICE, label="Claude Code")
-    _, narrow_token = core.state.create_token(ALICE, label="Codex", chats=[ThreadKey("feishu", OTHER_CHAT)])
-    revoked, revoked_token = core.state.create_token(ALICE, label="old")
-    core.state.revoke_token(revoked.id)
-    _, expired_token = core.state.create_token(ALICE, label="expired", expires_at=int(time.time()) - 10)
-    _, bob_token = core.state.create_token(BOB, label="bob")
+    with FakeCheckService(secret="svc-chatlog-secret-0123456789abcdef") as check:
+        settings = replace(settings, key_check_url=check.url, key_check_secret=check.secret)
+        alice_key = check.add(ALICE, name="爱丽丝")
+        bob_key = check.add(BOB, name="鲍勃")
+        wrong_key = "pk_" + "not-a-registered-key"
 
-    with serving(create_app(settings, core=core), port) as url:
-        health = httpx2.get(f"{url}/healthz")
-        assert health.status_code == 200 and health.json()["status"] == "ok"
-        assert "chats" not in health.text
+        with serving(create_app(settings, core=core), port) as url:
+            health = httpx2.get(f"{url}/healthz")
+            assert health.status_code == 200 and health.json()["status"] == "ok"
+            assert "chats" not in health.text
 
-        no_token = httpx2.post(f"{url}/mcp", json=INIT, headers=HEADERS)
-        assert no_token.status_code == 401
-        for bad in ("clg_wrong", revoked_token, expired_token, "Bearer"):
-            response = httpx2.post(f"{url}/mcp", json=INIT, headers={**HEADERS, "Authorization": f"Bearer {bad}"})
-            assert response.status_code == 401, bad
-        wrong_host = httpx2.post(f"{url}/mcp", json=INIT,
-                                 headers={**HEADERS, "Authorization": f"Bearer {alice_token}", "Host": "evil.example"})
-        assert wrong_host.status_code == 421
+            no_token = httpx2.post(f"{url}/mcp", json=INIT, headers=HEADERS)
+            assert no_token.status_code == 401
+            for bad in (wrong_key, "clg_wrong", "Bearer"):
+                response = httpx2.post(f"{url}/mcp", json=INIT, headers={**HEADERS, "Authorization": f"Bearer {bad}"})
+                assert response.status_code == 401, bad
+            wrong_host = httpx2.post(f"{url}/mcp", json=INIT,
+                                     headers={**HEADERS, "Authorization": f"Bearer {alice_key}", "Host": "evil.example"})
+            assert wrong_host.status_code == 421
 
-        chats = call_with_token(url, alice_token, "list_chats", {})
-        assert {c["chat_id"] for c in chats.structured_content["chats"]} == {FIXTURE_CHAT, OTHER_CHAT}
-        narrow = call_with_token(url, narrow_token, "list_chats", {})
-        assert [c["chat_id"] for c in narrow.structured_content["chats"]] == [OTHER_CHAT]
-        assert call_with_token(url, narrow_token, "read_messages", {"chat": FIXTURE_CHAT}).is_error
-        bob_view = call_with_token(url, bob_token, "search_messages", {"query": "感知接口"})
-        assert {h["message"]["chat_id"] for h in bob_view.structured_content["hits"]} == {SECRET_CHAT}
+            chats = call_with_token(url, alice_key, "list_chats", {})
+            assert {c["chat_id"] for c in chats.structured_content["chats"]} == {FIXTURE_CHAT, OTHER_CHAT}
+            bob_view = call_with_token(url, bob_key, "search_messages", {"query": "感知接口"})
+            assert {h["message"]["chat_id"] for h in bob_view.structured_content["hits"]} == {SECRET_CHAT}
+            assert call_with_token(url, bob_key, "read_messages", {"chat": FIXTURE_CHAT}).is_error
 
-        # the background indexer picks up new messages while serving
-        Chat(settings.cache_dir, OTHER_CHAT, "另一个群").append(
-            block(4, "om_o4", "李雷", "2026-12-04 09:00:00", "新增的里程碑讨论"))
-        deadline = time.monotonic() + 15
-        while True:
-            found = call_with_token(url, alice_token, "search_messages", {"query": "里程碑讨论"})
-            if found.structured_content["hits"] or time.monotonic() > deadline:
-                break
-            time.sleep(0.2)
-        assert [h["message"]["msg_id"] for h in found.structured_content["hits"]] == ["om_o4"]
+            # the background indexer picks up new messages while serving
+            Chat(settings.cache_dir, OTHER_CHAT, "另一个群").append(
+                block(4, "om_o4", "李雷", "2026-12-04 09:00:00", "新增的里程碑讨论"))
+            deadline = time.monotonic() + 15
+            while True:
+                found = call_with_token(url, alice_key, "search_messages", {"query": "里程碑讨论"})
+                if found.structured_content["hits"] or time.monotonic() > deadline:
+                    break
+                time.sleep(0.2)
+            assert [h["message"]["msg_id"] for h in found.structured_content["hits"]] == ["om_o4"]
+
+        # key checks answered each caller: bearer service secret, scope, client source
+        by_key = {c.key: c for c in check.calls}
+        assert by_key[alice_key].auth == f"Bearer {check.secret}"
+        assert by_key[alice_key].scope == "chatlog.read"
+        assert by_key[alice_key].source, "client address is reported as source"
 
     audit = core.state.recent_audit(50)
-    assert {e.client for e in audit} >= {"Claude Code", "Codex", "bob"}
-    used = {t.label: t.last_used_at for t in core.state.tokens()}
-    assert used["Claude Code"] and used["Codex"]
+    # 审计里记的是哪一把密钥（前缀），人由 subject 记
+    assert {e.client for e in audit} >= {f"pk:{alice_key[:11]}…", f"pk:{bob_key[:11]}…"}
+    assert any(e.subject == ALICE for e in audit)
 
 
 def test_allowed_hosts():

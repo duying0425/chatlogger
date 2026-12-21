@@ -1,21 +1,23 @@
 """Who is calling: token verification and the ``Principal`` of the current request.
 
-HTTP callers authenticate with a bearer token. ``PersonalTokenVerifier`` checks
-personal access tokens (``clg_…``) against the state database; ``JwtTokenVerifier``
-checks OAuth access tokens (RFC 9068 JWTs signed by the pm-assist Hub);
-``CompositeTokenVerifier`` tries them in order. The verified ``AccessToken``
-carries the caller's open_id in ``subject`` and an optional chat restriction in
-``claims["chats"]``.
+HTTP callers authenticate with a bearer token. ``PmKeyVerifier`` checks
+pm-assist personal keys (``pk_…``) against the business service's
+``/api/keys/check`` endpoint; ``JwtTokenVerifier`` checks OAuth access tokens
+(RFC 9068 JWTs signed by the pm-assist Hub); ``CompositeTokenVerifier``
+dispatches by prefix. The verified ``AccessToken`` carries the caller's
+open_id in ``subject``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from typing import Any, Protocol
 
 import anyio
@@ -23,14 +25,29 @@ import jwt
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 
-from chatlog_core.access import Principal, thread_keys
-from chatlog_core.model import CHANNEL_FEISHU
-from chatlog_core.state import TOKEN_PREFIX, StateStore
+from chatlog_core.access import Principal, SCOPE_READ
+from chatlog_core.settings import Settings
 
 log = logging.getLogger("chatlog_mcp.auth")
 
+PM_KEY_PREFIX = "pk_"
+"""pm-assist personal keys start with this; everything else is treated as a JWT."""
+
 PrincipalResolver = Callable[[], Principal]
 """Returns the caller of the request being handled."""
+
+_client_addr: ContextVar[str | None] = ContextVar("chatlog_mcp_client_addr", default=None)
+"""The HTTP client's address, set by ``chatlog_mcp.app`` for the request being served."""
+
+
+def set_client_addr(addr: str | None) -> None:
+    """Remember the HTTP client's address (``app``'s middleware calls this per request)."""
+    _client_addr.set(addr)
+
+
+def client_addr_source() -> str:
+    """The HTTP client's address if a request is being served; empty otherwise."""
+    return _client_addr.get() or ""
 
 
 class SigningKeySource(Protocol):
@@ -112,43 +129,118 @@ def _http_get(url: str, timeout: float) -> bytes:
     return data
 
 
-class PersonalTokenVerifier:
-    """``TokenVerifier`` for personal access tokens stored (hashed) in the state database."""
+CHECK_MAX_BYTES = 64 * 1024
+CHECK_TIMEOUT = 5.0
+CHECK_OK_TTL = 60.0
+CHECK_REFUSED_TTL = 10.0
+CHECK_CACHE_MAX = 1000
 
-    def __init__(self, state: StateStore) -> None:
-        self.state = state
+
+_MISS = object()
+"""Cache sentinel: no entry (or an expired one) for this key."""
+
+
+def _http_post_json(url: str, secret: str, body: dict, timeout: float) -> dict:
+    """POST ``body`` with the service secret; returns the decoded JSON reply."""
+    raw = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(url, data=raw, method="POST",
+                                     headers={"Authorization": f"Bearer {secret}",
+                                              "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - configured URL
+        data = response.read(CHECK_MAX_BYTES + 1)
+    if len(data) > CHECK_MAX_BYTES:
+        raise ValueError("key-check reply too large")
+    return json.loads(data)
+
+
+class PmKeyVerifier(TokenVerifier):
+    """pm-assist personal keys (``pk_…``), checked by the business service.
+
+    The key is POSTed to ``settings.key_check_url`` (scope ``chatlog.read``, the
+    MCP request's client address as ``source``); an ``ok`` reply yields an
+    ``AccessToken`` for the returned Feishu open_id. Results are cached by the
+    key's SHA-256 (60 s accepted / 10 s refused, bounded); network errors,
+    timeouts and non-200 replies refuse the call, log a warning without the
+    key and are not cached.
+    """
+
+    def __init__(self, settings: Settings, *, source: Callable[[], str] | None = client_addr_source,
+                 fetch: Callable[[str, str, dict, float], dict] | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        if not settings.key_check_url or not settings.key_check_secret:
+            raise ValueError("PmKeyVerifier needs key_check_url and key_check_secret")
+        self.url = settings.key_check_url
+        self.secret = settings.key_check_secret
+        self.source = source
+        self._fetch = fetch or _http_post_json
+        self._clock = clock
+        self._cache: dict[str, tuple[float, AccessToken | None]] = {}
+        self._lock = threading.Lock()
+
+    def _lookup(self, hashed: str) -> AccessToken | None | object:
+        """The cached verdict for this key: an ``AccessToken``, ``None`` (refused) or ``_MISS``."""
+        with self._lock:
+            found = self._cache.get(hashed)
+            if found is not None:
+                if found[0] <= self._clock():
+                    del self._cache[hashed]  # expired
+                else:
+                    return found[1]
+        return _MISS
+
+    def _remember(self, hashed: str, access: AccessToken | None, ttl: float) -> None:
+        with self._lock:
+            self._cache[hashed] = (self._clock() + ttl, access)
+            while len(self._cache) > CHECK_CACHE_MAX:      # drop the oldest entry
+                self._cache.pop(next(iter(self._cache)))
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if not token.startswith(TOKEN_PREFIX):
+        if not token.startswith(PM_KEY_PREFIX):
             return None
-        record = await anyio.to_thread.run_sync(self.state.verify_token, token)
-        if record is None:
+        hashed = _key_digest(token)
+        cached = self._lookup(hashed)
+        if cached is not _MISS:
+            return cached
+        body = {"key": token, "scope": "chatlog.read", "source": self.source() if self.source else ""}
+        try:
+            reply = await anyio.to_thread.run_sync(
+                lambda: self._fetch(self.url, self.secret, body, CHECK_TIMEOUT))
+        except Exception as exc:  # network, timeout or HTTP error status
+            log.warning("pm key check at %s failed (%s); refusing", self.url, type(exc).__name__)
             return None
-        claims: dict[str, object] = {"kind": "pat", "label": record.label}
-        if record.chats is not None:
-            claims["chats"] = sorted(str(key) for key in record.chats)
-        return AccessToken(
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            self._remember(hashed, None, CHECK_REFUSED_TTL)
+            return None
+        access = AccessToken(
             token=token,
-            client_id=f"pat:{record.id}",
-            scopes=sorted(record.scopes),
-            expires_at=record.expires_at,
-            subject=record.subject,
-            claims=claims,
+            client_id=f"pk:{reply.get('key') or ''}",
+            scopes=[SCOPE_READ],
+            expires_at=None,
+            subject=str(reply.get("open_id") or ""),
+            claims={"kind": "pm-key"},
         )
+        if not access.subject:
+            self._remember(hashed, None, CHECK_REFUSED_TTL)
+            return None
+        self._remember(hashed, access, CHECK_OK_TTL)
+        return access
+
+
+def _key_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class CompositeTokenVerifier:
-    """Tries several verifiers in order; the first that accepts the token wins."""
+    """``pk_`` keys go to ``PmKeyVerifier``; anything else is a Hub JWT."""
 
-    def __init__(self, verifiers: Sequence[TokenVerifier]) -> None:
-        self.verifiers = tuple(verifiers)
+    def __init__(self, pm_key: PmKeyVerifier | None, jwt_verifier: TokenVerifier) -> None:
+        self.pm_key = pm_key
+        self.jwt_verifier = jwt_verifier
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        for verifier in self.verifiers:
-            access = await verifier.verify_token(token)
-            if access is not None:
-                return access
-        return None
+        if token.startswith(PM_KEY_PREFIX):
+            return None if self.pm_key is None else await self.pm_key.verify_token(token)
+        return await self.jwt_verifier.verify_token(token)
 
 
 class _Rejected(Exception):
@@ -251,13 +343,8 @@ class JwtTokenVerifier:
 def principal_from_token(access: AccessToken) -> Principal:
     """The ``Principal`` an access token stands for."""
     claims = access.claims or {}
-    raw_chats = claims.get("chats")
-    chats = None
-    if isinstance(raw_chats, list | tuple):
-        chats = thread_keys((str(c) for c in raw_chats), default_channel=CHANNEL_FEISHU)
     client = str(claims.get("label") or access.client_id)
-    return Principal(subject=access.subject or access.client_id, client=client, scopes=frozenset(access.scopes),
-                     chats=chats)
+    return Principal(subject=access.subject or access.client_id, client=client, scopes=frozenset(access.scopes))
 
 
 def token_principal() -> Principal:

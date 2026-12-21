@@ -122,6 +122,13 @@ class Settings:
     oauth_audience: str | None = None
     """Expected ``aud`` of access tokens (RFC 8707); defaults to ``public_url``."""
 
+    # --- pm-assist personal keys (``pk_``, checked by the business service) ---
+    key_check_url: str | None = None
+    """The business service's key-check endpoint, e.g. ``http://business:8000/api/keys/check``;
+    unset means ``pk_`` keys are not accepted."""
+    key_check_secret: str | None = None
+    """The service secret registered in the business service's ``KEY_CHECK_CLIENTS``."""
+
     @property
     def archive_tz(self) -> timezone:
         return timezone(timedelta(hours=self.archive_utc_offset_hours))
@@ -144,6 +151,13 @@ class Settings:
         oauth_jwks_url = env.get("CHATLOG_OAUTH_JWKS_URL", "").strip() or None
         if oauth_jwks_url is None and oauth_issuer:
             oauth_jwks_url = oauth_issuer.rstrip("/") + "/oauth/jwks"
+        key_check_url = env.get("CHATLOG_KEY_CHECK_URL", "").strip() or None
+        key_check_secret = env.get("CHATLOG_KEY_CHECK_SECRET", "").strip() or None
+        if bool(key_check_url) != bool(key_check_secret):
+            raise SettingsError(
+                "CHATLOG_KEY_CHECK_URL and CHATLOG_KEY_CHECK_SECRET must be set together"
+                " (both or neither) to accept pm-assist personal keys"
+            )
         settings = cls(
             cache_dir=cache_dir,
             source_db=source_db,
@@ -171,6 +185,8 @@ class Settings:
             oauth_issuer=oauth_issuer,
             oauth_jwks_url=oauth_jwks_url,
             oauth_audience=env.get("CHATLOG_OAUTH_AUDIENCE", "").strip() or public_url,
+            key_check_url=key_check_url,
+            key_check_secret=key_check_secret,
         )
         if settings.search_default_limit > settings.search_max_limit:
             raise SettingsError("CHATLOG_SEARCH_DEFAULT_LIMIT exceeds CHATLOG_SEARCH_MAX_LIMIT")
@@ -206,6 +222,8 @@ ENV = (
     "CHATLOG_OAUTH_ISSUER",
     "CHATLOG_OAUTH_JWKS_URL",
     "CHATLOG_OAUTH_AUDIENCE",
+    "CHATLOG_KEY_CHECK_URL",
+    "CHATLOG_KEY_CHECK_SECRET",
 )
 """Environment variables understood by ``Settings.from_env``."""
 

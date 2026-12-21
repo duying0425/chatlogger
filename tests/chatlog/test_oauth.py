@@ -22,6 +22,7 @@ from jwt.algorithms import ECAlgorithm
 from chatlog_core.settings import Settings, SettingsError
 from chatlog_mcp.app import create_app
 from tests.chatlog.archive import ALICE, BOB, FIXTURE_CHAT, OTHER_CHAT, SECRET_CHAT
+from tests.chatlog.check_service import FakeCheckService
 from tests.chatlog.http_support import HEADERS, INIT, _free_port, call_with_token, serving
 
 ISSUER = "https://hub.example/hub"
@@ -99,29 +100,32 @@ def hub():
 
 
 @pytest.mark.env(CHATLOG_INDEX_INTERVAL="0")
-def test_jwt_and_personal_tokens_side_by_side(world, hub):
+def test_jwt_and_pm_keys_side_by_side(world, hub):
     settings, core, _ = world
     port = _free_port()
     aud = f"http://127.0.0.1:{port}/mcp"
-    _, alice_pat = core.state.create_token(ALICE, label="PAT")
-    revoked, revoked_pat = core.state.create_token(ALICE, label="revoked")
-    core.state.revoke_token(revoked.id)
 
-    app = create_app(oauth_settings(settings, port), core=core, jwks_client=StaticJwks(hub))
-    with serving(app, port) as url:
-        via_pat = call_with_token(url, alice_pat, "list_chats", {})
-        via_jwt = call_with_token(url, hub.sign(make_claims(aud, sub=ALICE)), "list_chats", {})
-        pat_view = {c["chat_id"] for c in via_pat.structured_content["chats"]}
-        jwt_view = {c["chat_id"] for c in via_jwt.structured_content["chats"]}
-        assert pat_view == jwt_view == {FIXTURE_CHAT, OTHER_CHAT}
+    with FakeCheckService(secret="svc-chatlog-secret-0123456789abcdef") as check:
+        alice_key = check.add(ALICE, name="爱丽丝")
+        revoked_key = check.add(ALICE, reply=check.refuse("密钥已被吊销"))
+        settings = replace(settings, key_check_url=check.url, key_check_secret=check.secret)
 
-        bob = call_with_token(url, hub.sign(make_claims(aud, sub=BOB)), "list_chats", {})
-        assert [c["chat_id"] for c in bob.structured_content["chats"]] == [SECRET_CHAT]
-        bob_hits = call_with_token(url, hub.sign(make_claims(aud, sub=BOB)), "search_messages", {"query": "感知接口"})
-        assert {h["message"]["chat_id"] for h in bob_hits.structured_content["hits"]} == {SECRET_CHAT}
+        app = create_app(oauth_settings(settings, port), core=core, jwks_client=StaticJwks(hub))
+        with serving(app, port) as url:
+            via_key = call_with_token(url, alice_key, "list_chats", {})
+            via_jwt = call_with_token(url, hub.sign(make_claims(aud, sub=ALICE)), "list_chats", {})
+            key_view = {c["chat_id"] for c in via_key.structured_content["chats"]}
+            jwt_view = {c["chat_id"] for c in via_jwt.structured_content["chats"]}
+            assert key_view == jwt_view == {FIXTURE_CHAT, OTHER_CHAT}
 
-        response = httpx2.post(f"{url}/mcp", json=INIT, headers={**HEADERS, "Authorization": f"Bearer {revoked_pat}"})
-        assert response.status_code == 401
+            bob = call_with_token(url, hub.sign(make_claims(aud, sub=BOB)), "list_chats", {})
+            assert [c["chat_id"] for c in bob.structured_content["chats"]] == [SECRET_CHAT]
+            bob_hits = call_with_token(url, hub.sign(make_claims(aud, sub=BOB)), "search_messages", {"query": "感知接口"})
+            assert {h["message"]["chat_id"] for h in bob_hits.structured_content["hits"]} == {SECRET_CHAT}
+
+            response = httpx2.post(f"{url}/mcp", json=INIT,
+                                   headers={**HEADERS, "Authorization": f"Bearer {revoked_key}"})
+            assert response.status_code == 401
 
 
 @pytest.mark.env(CHATLOG_INDEX_INTERVAL="0")
@@ -187,10 +191,14 @@ def test_protected_resource_metadata_is_public(world, hub):
 
 @pytest.mark.env(CHATLOG_INDEX_INTERVAL="0")
 def test_without_oauth_the_metadata_path_is_404(world):
+    """No OAuth issuer (personal keys only): the protected-resource metadata is not published."""
     settings, core, _ = world
     port = _free_port()
-    with serving(create_app(replace(settings, http_port=port), core=core), port) as url:
-        assert httpx2.get(f"{url}/.well-known/oauth-protected-resource/mcp").status_code == 404
+    with FakeCheckService(secret="svc-chatlog-secret-0123456789abcdef") as check:
+        settings = replace(settings, http_port=port, key_check_url=check.url, key_check_secret=check.secret)
+        with serving(create_app(settings, core=core), port) as url:
+            assert httpx2.get(f"{url}/.well-known/oauth-protected-resource/mcp").status_code == 404
+            assert httpx2.get(f"{url}/healthz").status_code == 200
 
 
 def test_oauth_settings():

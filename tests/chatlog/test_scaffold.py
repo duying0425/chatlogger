@@ -63,5 +63,4 @@ def test_whitelist_policy_intersects_all_rules() -> None:
     assert policy.scope(Principal("ou_me", "t")).keys == {b}
     assert policy.scope(Principal("ou_other", "t")).keys == frozenset()
     assert policy.scope(Principal("local:op", "stdio", operator=True)).keys == {b, c}
-    assert policy.scope(Principal("ou_me", "t", chats=frozenset({a}))).keys == frozenset()
     assert policy.scope(Principal("ou_me", "t", scopes=frozenset())).keys == frozenset()

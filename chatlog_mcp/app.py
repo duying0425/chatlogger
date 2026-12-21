@@ -19,18 +19,20 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from chatlog_core import __version__
 from chatlog_core.access import SCOPE_READ
 from chatlog_core.runtime import Core
 from chatlog_core.service import ChatlogService
 from chatlog_core.settings import Settings, SettingsError
-from chatlog_core.state import StateStore
 from chatlog_mcp.auth import (
     CompositeTokenVerifier,
     JwtTokenVerifier,
-    PersonalTokenVerifier,
+    PmKeyVerifier,
     SigningKeySource,
+    client_addr_source,
+    set_client_addr,
     token_principal,
 )
 from chatlog_mcp.server import build_server
@@ -90,35 +92,40 @@ async def index_loop(core: Core, interval: float) -> None:
         await anyio.sleep(interval)
 
 
-def auth_stack(
-    settings: Settings, state: StateStore, *, jwks_client: SigningKeySource | None = None
-) -> tuple[TokenVerifier, AuthSettings]:
+def auth_stack(settings: Settings, *, jwks_client: SigningKeySource | None = None) -> tuple[TokenVerifier, AuthSettings]:
     """The token verifier and auth settings for the HTTP server, from ``settings``.
 
+    ``pk_`` personal keys from pm-assist are checked against the business service's
+    key-check endpoint (``PmKeyVerifier``; needs both ``CHATLOG_KEY_CHECK_URL`` and
+    ``CHATLOG_KEY_CHECK_SECRET``, which ``Settings.from_env`` requires together).
     With ``oauth_issuer`` set, OAuth access tokens from that authorization server are
-    accepted next to personal tokens, and the SDK publishes RFC 9728 protected-resource
+    accepted next to them, and the SDK publishes RFC 9728 protected-resource
     metadata at ``/.well-known/oauth-protected-resource/mcp`` (derived from
     ``resource_server_url``) and points 401s at it. ``validate_token_resource`` stays
-    off: the JWT verifier checks ``aud`` itself, and personal tokens carry no resource.
+    off: the JWT verifier checks ``aud`` itself, and personal keys carry no resource.
     """
+    pm_key = PmKeyVerifier(settings, source=client_addr_source) if settings.key_check_url else None
     if not settings.oauth_issuer:
+        if pm_key is None:
+            raise SettingsError("无法认证任何令牌：请配置 CHATLOG_KEY_CHECK_URL 和 CHATLOG_KEY_CHECK_SECRET"
+                                "（个人密钥），或 CHATLOG_OAUTH_ISSUER（OAuth）")
         base_url = settings.public_url or f"http://{settings.http_host}:{settings.http_port}"
         return (
-            PersonalTokenVerifier(state),
+            pm_key,
             AuthSettings(issuer_url=base_url, resource_server_url=None, required_scopes=[SCOPE_READ]),
         )
     audience = settings.oauth_audience or settings.public_url
     if not audience:
         raise SettingsError("oauth_issuer is set but neither oauth_audience nor public_url is; set CHATLOG_PUBLIC_URL")
-    verifier = CompositeTokenVerifier([
-        PersonalTokenVerifier(state),
+    verifier = CompositeTokenVerifier(
+        pm_key,
         JwtTokenVerifier(
             issuer=settings.oauth_issuer,
             audience=audience,
             jwks_url=settings.oauth_jwks_url,
             jwks_client=jwks_client,
         ),
-    ])
+    )
     return (
         verifier,
         AuthSettings(
@@ -128,6 +135,31 @@ def auth_stack(
             validate_token_resource=False,
         ),
     )
+
+
+def _caller_address(scope: Scope) -> str | None:
+    """The caller's address for the key's usage record: Cloudflare and the gateway pass it on in headers
+    (same order as pm-assist's ``user_keys.client_address``); otherwise the socket peer. Informational only."""
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+    for name in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
+        if headers.get(name):
+            return headers[name].split(",")[0].strip()
+    client = scope.get("client")
+    return client[0] if client else None
+
+
+def client_addr_middleware(app: ASGIApp) -> ASGIApp:
+    """Remember each request's client address, so key checks can report it as ``source``."""
+
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            set_client_addr(_caller_address(scope))
+        try:
+            await app(scope, receive, send)
+        finally:
+            set_client_addr(None)
+
+    return wrapped
 
 
 def create_app(
@@ -140,7 +172,7 @@ def create_app(
     settings = settings or Settings.from_env()
     core = core or Core.open(settings)
     service = ChatlogService(core.store, core.policy, core.state, settings)
-    token_verifier, auth = auth_stack(settings, core.state, jwks_client=jwks_client)
+    token_verifier, auth = auth_stack(settings, jwks_client=jwks_client)
     server = build_server(service, token_principal, settings=settings, token_verifier=token_verifier, auth=auth)
 
     @server.custom_route("/healthz", methods=["GET"])
@@ -175,7 +207,7 @@ def create_app(
     app.router.lifespan_context = lifespan
     app.state.core = core
     app.state.service = service
-    return app
+    return client_addr_middleware(app)
 
 
 def __getattr__(name: str) -> Any:

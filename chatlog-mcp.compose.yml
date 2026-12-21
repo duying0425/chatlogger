@@ -24,6 +24,9 @@ services:
       # 反向代理转发时带的其他 Host 值，逗号分隔
       CHATLOG_ALLOWED_HOSTS: ${CHATLOG_ALLOWED_HOSTS:-}
       CHATLOG_INDEX_INTERVAL: ${CHATLOG_INDEX_INTERVAL:-60}
+      # pm-assist 个人密钥（pk_）：业务服务的核对接口和 chatlog-mcp 自己的服务密钥（占位，务必替换）
+      CHATLOG_KEY_CHECK_URL: ${CHATLOG_KEY_CHECK_URL:-}
+      CHATLOG_KEY_CHECK_SECRET: ${CHATLOG_KEY_CHECK_SECRET:-}
     volumes:
       - ./cache:/archive/cache:ro
       - ./data:/archive/data:ro

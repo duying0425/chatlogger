@@ -63,12 +63,8 @@ def test_list_chats_order_and_fields(world):
     assert [c.chat_id for c in svc.list_chats(alice, active_since="2026-12-01").chats] == [OTHER_CHAT]
 
 
-def test_token_restrictions_narrow_the_scope(world):
+def test_principal_without_read_scope_sees_nothing(world):
     _, _, svc = world
-    narrowed = Principal(ALICE, "test", chats=frozenset({ThreadKey("feishu", OTHER_CHAT)}))
-    assert [c.chat_id for c in svc.list_chats(narrowed).chats] == [OTHER_CHAT]
-    with pytest.raises(NotVisible):
-        svc.read_messages(narrowed, chat=FIXTURE_CHAT)
     no_scope = Principal(ALICE, "test", scopes=frozenset())
     assert svc.list_chats(no_scope).chats == []
 
