@@ -81,7 +81,7 @@ Hub 的公钥缓存在内存里，5 分钟重取一次；令牌里的 `kid` 不�
 
 - 地址 `https://pm.tmhcorps.cn/chatlog/mcp`，由 pm-assist 的网关转发到容器 `chatlog-mcp`，不单独开端口；登录走 pm-assist Hub。
 - NAS 目录 `/volume2/docker/chatlog-mcp`（权限 700）：`compose.yaml`、`key_check.env`（0600，`CHATLOG_KEY_CHECK_SECRET`，与 pm-assist 业务 `.env` 的 `KEY_CHECK_CLIENTS` 里 `chatlog-mcp:` 后面那段一致，改一处要两处一起改）、`state/`（索引、白名单、审计）、`releases/<提交>/`（离线构建用的代码、锁定哈希的依赖和 `check.sh`）。只读挂载 chatlogger 的 `cache/`、`data/`，chatlogger 本体不受影响。
-- 当前镜像 `chatlog-mcp:dbeba0c`（2026-12-22 起，认 PM 助理的 `pk_` 个人密钥，经 `http://business:8000/api/keys/check` 核对；上一版 `a88d448`，回退在 pm-assist 发布目录 `releases/auth-simplify-7c18013` 执行 `python3 hubstep.py mcp-rollback`）。新版本：组装 `releases/<提交>/`，跑 `check.sh`（构建、测试、用真实归档建临时索引对账），通过后改 `compose.yaml` 的镜像再 `docker-compose -p chatlog-mcp -f compose.yaml up -d`。
+- 当前镜像 `chatlog-mcp:0996ed5`（2026-12-22 12:56 起，随 PM 助理 v1.27.0 上线：认 PM 助理的 `pk_` 个人密钥，经 `http://business:8000/api/keys/check` 核对；每分钟经 `CHATLOG_PROJECTS_URL` 同步群的项目登记。上一版 `dbeba0c`，回退在 pm-assist 发布目录 `releases/chat-projects-06696a6` 执行 `python3 hubstep.py mcp-rollback`）。新版本：组装 `releases/<提交>/`，跑 `check.sh`（构建、测试、用真实归档建临时索引对账），通过后改 `compose.yaml` 的镜像再 `docker-compose -p chatlog-mcp -f compose.yaml up -d`。
 - 开放群（默认全部关闭，由用户决定开哪些）：`docker exec chatlog-mcp python -m chatlog_core expose on 群名或ID --note 原因`，`expose off` 关闭，`expose list` 查看，立即生效。
 - `state/` 里的索引可以删掉重建；白名单和审计在 `chatlog_state.db`，不能重建。
 - chatlogger 网页本身：NAS 上 `/volume2/docker/chatlogger` 是本仓库的检出（2026-12-22 起 `dbeba0c`），`docker-compose -f docker-compose.yml build` 后 `up -d` 更新；令牌向 Hub 取（`hub_config.json` 里 chatlogger 项 `tokens: "hub"`），登录经 Hub 单点登录。上一版镜像留作 `chatlogger:pre-auth-040488c`，回退用同一发布目录的 `python3 hubstep.py chatlogger-rollback`。
