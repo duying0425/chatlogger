@@ -74,6 +74,8 @@ class ChatView:
     last_time: str | None
     doc_count: int
     resource_uri: str
+    projects: list[str] = field(default_factory=list)
+    """pm-assist projects this chat is registered to; empty when none or not linked."""
 
 
 @dataclass(frozen=True)

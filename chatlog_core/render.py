@@ -97,9 +97,10 @@ def _footer(notes: list[str], next_cursor: str | None) -> list[str]:
 def _chat_line(chat: ChatView) -> str:
     names = f"（也叫：{'、'.join(chat.other_names)}）" if chat.other_names else ""
     status = "" if chat.status == "normal" else f" [{chat.status}]"
+    projects = f"  项目：{'、'.join(chat.projects)}" if chat.projects else ""
     return (
         f"- {chat.name}{names}{status}  chat_id={chat.chat_id}  {chat.message_count} 条  "
-        f"{_time(chat.first_time)} ~ {_time(chat.last_time)}  文档快照 {chat.doc_count} 份"
+        f"{_time(chat.first_time)} ~ {_time(chat.last_time)}  文档快照 {chat.doc_count} 份{projects}"
     )
 
 

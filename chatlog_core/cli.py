@@ -88,7 +88,8 @@ def cmd_index(core: Core, args: argparse.Namespace) -> int:
 
 def cmd_stats(core: Core, args: argparse.Namespace) -> int:
     stats = core.store.stats()
-    exposed = core.state.exposed()
+    _sync_projects(core)
+    exposed = core.policy.open_threads()
     tz = core.settings.archive_tz
     if args.json:
         _print_json(
@@ -150,13 +151,15 @@ def cmd_expose(core: Core, args: argparse.Namespace) -> int:
     if args.action == "list":
         entries = core.state.exposure()
         names = {t.key: t.name for t in core.store.list_threads(ThreadScope.everything())}
-        if not entries:
-            print("白名单为空：所有会话都未开放")
-        for entry in entries:
-            state = "开放" if entry.exposed else "关闭"
-            note = f"  备注：{entry.note}" if entry.note else ""
-            print(f"  {state}  {entry.key.external_id}  {names.get(entry.key, '（未索引）')}  {entry.updated_at}{note}")
-        return 0
+        if core.projects is None:
+            if not entries:
+                print("白名单为空：所有会话都未开放")
+            for entry in entries:
+                state = "开放" if entry.exposed else "关闭"
+                note = f"  备注：{entry.note}" if entry.note else ""
+                print(f"  {state}  {entry.key.external_id}  {names.get(entry.key, '（未索引）')}  {entry.updated_at}{note}")
+            return 0
+        return _expose_list_with_projects(core, entries, names)
     if not args.chats:
         raise CliError("请写要开关的会话（群 ID 或群名）")
     indexed = core.store.thread_keys()
@@ -165,6 +168,75 @@ def cmd_expose(core: Core, args: argparse.Namespace) -> int:
         core.state.set_exposure(key, args.action == "on", note=args.note, actor="cli")
         warn = "" if key in indexed else "（尚未索引）"
         print(f"{'已开放' if args.action == 'on' else '已关闭'} {key.external_id}{warn}")
+    return 0
+
+
+def _expose_list_with_projects(core: Core, entries: list, names: dict) -> int:
+    """``expose list`` with projects linked: local whitelist rows plus project-opened threads."""
+    _sync_projects(core)
+    by_key = {entry.key: entry for entry in entries}
+    open_keys = core.policy.open_threads()
+    project_open = core.projects.project_open()
+    if not by_key and not project_open:
+        print("白名单为空，也没有随项目开放的群：所有会话都未开放")
+        return 0
+    for key in sorted({*by_key, *project_open}, key=str):
+        entry = by_key.get(key)
+        projects = core.projects.projects_of(key)
+        if entry is not None and entry.exposed:
+            reason = "本地开放"
+        elif entry is not None:
+            reason = "本地关闭" + ("，不随项目开放" if key in project_open else "")
+        else:
+            reason = f"随项目 {'、'.join(projects)} 开放" if projects else "随项目开放"
+        state = "开放" if key in open_keys else "关闭"
+        projects_note = f"  项目：{'、'.join(projects)}" if projects else ""
+        updated = f"  {entry.updated_at}" if entry is not None else ""
+        note = f"  备注：{entry.note}" if entry is not None and entry.note else ""
+        print(f"  {state}（{reason}）  {key.external_id}  {names.get(key, '（未索引）')}{updated}{projects_note}{note}")
+    return 0
+
+
+def _sync_projects(core: Core) -> None:
+    """A CLI process starts with no project data: sync once so 随项目开放 shows as it is now."""
+    if core.projects is not None and core.projects.is_stale():
+        result = core.projects.sync()
+        if result.error:
+            print(f"注意：同步 PM 助理的项目失败（{result.error}），下面只按本地白名单算开放", file=sys.stderr)
+
+
+def cmd_projects(core: Core, args: argparse.Namespace) -> int:
+    """Sync once and print the state of the project mirror (no message text)."""
+    if core.projects is None:
+        print("未接入 PM 助理的项目（CHATLOG_PROJECTS_URL 没有配置）；开放规则只看本地白名单")
+        return 0
+    result = core.projects.sync()
+    if args.json:
+        status = core.projects.status()
+        _print_json({
+            "result": asdict(result),
+            "status": {**asdict(status), "last_success": status.last_success},
+            "projects": [
+                {"name": name, "threads": sorted(str(k) for k in core.projects.threads_in(name))}
+                for name in core.projects.known_projects()
+            ],
+        })
+        return 0
+    if result.error:
+        print(f"同步失败：{result.error}")
+        print("保留上一次的数据；恢复前「随项目开放」按过期规则处理")
+    else:
+        print(f"同步成功：发送 {result.threads_sent} 个群，登记 {result.registered} 个，随项目开放 {result.opened} 个"
+              f"（用时 {result.seconds:.2f} 秒）")
+    status = core.projects.status()
+    if status.last_error:
+        print(f"最近一次失败：{status.last_error}")
+    print(f"状态：{'过期' if status.stale else '有效'}；项目：{'、'.join(status.projects) or '（暂无）'}")
+    names = {t.key: t.name for t in core.store.list_threads(ThreadScope.everything())}
+    for name in core.projects.known_projects():
+        for key in sorted(core.projects.threads_in(name), key=str):
+            open_via = "随项目开放" if key in core.projects.project_open() else "未随项目开放"
+            print(f"  {name}  {key.external_id}  {names.get(key, '（未索引）')}  {open_via}")
     return 0
 
 
@@ -247,6 +319,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("chats", nargs="*", help="群 ID 或群名")
     p.add_argument("--note", help="备注，例如开放原因")
     p.set_defaults(func=cmd_expose)
+
+    p = sub.add_parser("projects", help="同步 PM 助理的项目登记并查看（需要 CHATLOG_PROJECTS_URL）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_projects)
 
     p = sub.add_parser("check", help="对账：索引条数与归档一致，抽样检索能命中（只输出数字）")
     p.add_argument("--sample", type=int, default=50)

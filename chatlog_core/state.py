@@ -152,6 +152,11 @@ class StateStore:
         rows = self._connect().execute("SELECT channel, external_id FROM exposure WHERE exposed = 1")
         return frozenset(ThreadKey(c, e) for c, e in rows)
 
+    def closed(self) -> frozenset[ThreadKey]:
+        """Threads switched off with ``expose off`` (the row stays); local off always wins."""
+        rows = self._connect().execute("SELECT channel, external_id FROM exposure WHERE exposed = 0")
+        return frozenset(ThreadKey(c, e) for c, e in rows)
+
     def exposure(self) -> list[ExposureEntry]:
         rows = self._connect().execute(
             "SELECT channel, external_id, exposed, note, updated_at, updated_by FROM exposure"

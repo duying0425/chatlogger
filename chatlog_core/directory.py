@@ -72,6 +72,15 @@ class ChatloggerDirectory:
         """Threads the person with this open_id has configured in chatlogger."""
         return self._current().threads_by_user.get(subject, frozenset())
 
+    def thread_owners(self) -> Mapping[ThreadKey, frozenset[str]]:
+        """Open_ids of everyone who configured each thread (from the same cached snapshot)."""
+        snap = self._current()
+        owners: dict[ThreadKey, set[str]] = {}
+        for open_id, keys in snap.threads_by_user.items():
+            for key in keys:
+                owners.setdefault(key, set()).add(open_id)
+        return {key: frozenset(people) for key, people in owners.items()}
+
     def thread_meta(self) -> Mapping[ThreadKey, ThreadMeta]:
         return self._current().meta
 

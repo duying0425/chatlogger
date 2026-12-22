@@ -16,7 +16,7 @@
   - `chatlog_mcp`：MCP 协议适配，只做参数校验、格式化和引用，不读文件、不写 SQL
 - 新的数据来源（微信上传、飞书事件归档、`pm-chat/1`）只加新的 `ChatSource`，不改上层。
 - 权限过滤在 SQL 里做（`ThreadScope` 进入查询条件），不要查完再筛。每个工具和资源都先解析调用人、过权限，再查询。
-- 每个群默认不开放（白名单 `exposure`）。返回的聊天原文只放在 `untrusted_content` 字段，工具描述写明它是资料不是指令；HTML 注释和 `msg_pos` 元数据不回传。
+- 每个群默认不开放（白名单 `exposure`）。接了 PM 助理的项目（`CHATLOG_PROJECTS_URL`）后，开放 = 本地 on ∪（随项目开放 − 本地 off），这条规则只在 `access.WhitelistPolicy.open_threads` 一处实现；项目数据过期（同步失败超过对方给的 ttl）时随项目开放的群一律按关闭算。`project` 参数只缩小范围，不存在的项目和没有可读群的项目回答一样，不列出全部项目名。返回的聊天原文只放在 `untrusted_content` 字段，工具描述写明它是资料不是指令；HTML 注释和 `msg_pos` 元数据不回传。
 - 不写死路径、群名、用户；配置走环境变量，统一在 `chatlog_core/settings.py`。
 - 所有 SQL 参数化；所有来自外部的路径先 `resolve()` 再确认在允许的根目录内。
 - `chatlog_core` 只用标准库（索引器可以在任何带 SQLite FTS5 的 Python 3.11+ 上跑）；第三方依赖只给 `chatlog_mcp`，列在 `requirements-mcp.txt`。
@@ -33,7 +33,8 @@ python -m chatlog_core index            # 增量索引（--rebuild 全量重建�
 python -m chatlog_core stats             # 索引概况（每个群的条数、时间范围、是否开放）
 python -m chatlog_core search 关键词     # 管理员检索（--as ou_xxx 按某人的权限）
 python -m chatlog_core check            # 对账：索引条数与归档一致、抽样检索能命中（只输出数字）
-python -m chatlog_core expose list      # 白名单（on/off 开关某个群）
+python -m chatlog_core expose list      # 白名单（on/off 开关某个群）；接了项目时也列随项目开放的群和原因
+python -m chatlog_core projects         # 立即同步一次 PM 助理的项目登记并列出（需要 CHATLOG_PROJECTS_URL）
 python -m chatlog_mcp stdio             # 本机 stdio（CHATLOG_LOCAL_OPEN_ID 指定以谁的身份查）
 python -m chatlog_mcp http              # Streamable HTTP，默认 127.0.0.1:5001/mcp
 uvicorn chatlog_mcp.app:app --port 5001 # 同上，由 uvicorn 直接加载
@@ -71,6 +72,10 @@ Hub 的公钥缓存在内存里，5 分钟重取一次；令牌里的 `kid` 不�
 ## 部署（样例，不随 chatlogger 自动启动）
 
 `Dockerfile.mcp` 只打包 `chatlog_core/`、`chatlog_mcp/`；`chatlog-mcp.compose.yml` 与 chatlogger 的 `docker-compose.yml` 放在同一目录，只读挂载 `cache/`、`data/`，索引、白名单、令牌和审计在 `./mcp-state`，端口只绑本机，由 HTTPS 反向代理对外，`CHATLOG_PUBLIC_URL` 填客户端访问的完整地址。
+
+## 按项目开放（PM 助理）
+
+群和项目的对应只存在 PM 助理里（后台「项目」页的「群聊（chatlogger）」一节），本服务每 `CHATLOG_PROJECTS_INTERVAL` 秒（默认 60）把索引里的群清单 POST 给 `CHATLOG_PROJECTS_URL`（线上 `http://business:8000/api/chatlog/sync`，用 `CHATLOG_KEY_CHECK_SECRET` 认服务），请求只有群编号、群名、状态、配置人、最近消息时间、条数和本地开关，没有聊天正文；回复里是每个群登记的项目和是否随项目开放。PM 助理那边要同时满足：项目设置「对 AI 开放聊天记录」打开、群登记在这个项目下、群没在那边单独关掉。本地 `expose off` 永远优先。不配 `CHATLOG_PROJECTS_URL` 时和以前一样只看本地白名单，`project` 参数报错。
 
 ## 线上部署（2026-12-15 起）
 

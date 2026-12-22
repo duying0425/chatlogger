@@ -61,7 +61,7 @@ def run_stdio(settings: Settings) -> int:
             logging.getLogger("chatlog_mcp").info(
                 "index: %d chats changed, +%d messages in %.2fs", stats.threads_changed, stats.messages_added, stats.seconds
             )
-        service = ChatlogService(core.store, core.policy, core.state, settings)
+        service = ChatlogService(core.store, core.policy, core.state, settings, project_names=core.projects)
         server = build_server(service, local_principal(settings.local_subject), settings=settings)
         server.run("stdio")
     finally:

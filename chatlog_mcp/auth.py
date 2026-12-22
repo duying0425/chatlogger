@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any, Protocol
 
@@ -26,6 +26,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 
 from chatlog_core.access import Principal, SCOPE_READ
+from chatlog_core.http import http_post_json
 from chatlog_core.settings import Settings
 
 log = logging.getLogger("chatlog_mcp.auth")
@@ -129,7 +130,6 @@ def _http_get(url: str, timeout: float) -> bytes:
     return data
 
 
-CHECK_MAX_BYTES = 64 * 1024
 CHECK_TIMEOUT = 5.0
 CHECK_OK_TTL = 60.0
 CHECK_REFUSED_TTL = 10.0
@@ -138,19 +138,6 @@ CHECK_CACHE_MAX = 1000
 
 _MISS = object()
 """Cache sentinel: no entry (or an expired one) for this key."""
-
-
-def _http_post_json(url: str, secret: str, body: dict, timeout: float) -> dict:
-    """POST ``body`` with the service secret; returns the decoded JSON reply."""
-    raw = json.dumps(body).encode("utf-8")
-    request = urllib.request.Request(url, data=raw, method="POST",
-                                     headers={"Authorization": f"Bearer {secret}",
-                                              "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - configured URL
-        data = response.read(CHECK_MAX_BYTES + 1)
-    if len(data) > CHECK_MAX_BYTES:
-        raise ValueError("key-check reply too large")
-    return json.loads(data)
 
 
 class PmKeyVerifier(TokenVerifier):
@@ -172,7 +159,7 @@ class PmKeyVerifier(TokenVerifier):
         self.url = settings.key_check_url
         self.secret = settings.key_check_secret
         self.source = source
-        self._fetch = fetch or _http_post_json
+        self._fetch = fetch or http_post_json
         self._clock = clock
         self._cache: dict[str, tuple[float, AccessToken | None]] = {}
         self._lock = threading.Lock()

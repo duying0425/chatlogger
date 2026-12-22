@@ -22,7 +22,14 @@ from typing import Any, TypeVar
 from urllib.parse import quote
 
 from chatlog_core.access import AccessPolicy, Principal
+from chatlog_core.errors import (
+    ChatlogError,
+    InvalidRequest,
+    NotVisible,
+    RateLimited,
+)
 from chatlog_core.model import CHANNEL_FEISHU, MESSAGE_KINDS, ThreadInfo, ThreadKey
+from chatlog_core.projects import ProjectNames
 from chatlog_core.settings import Settings
 from chatlog_core.state import AuditEntry, StateStore
 from chatlog_core.store.base import MessageFilter, MessageStore, Position, StoredDoc, StoredMessage, ThreadScope
@@ -68,28 +75,9 @@ MAX_WINDOW = 50
 DOC_HITS = 5
 DIGEST_SCAN_LIMIT = 20_000
 
-
-# ----- errors -----
-
-
-class ChatlogError(Exception):
-    """A problem the caller can fix; the message is shown to the model as is."""
-
-    code = "invalid"
-
-
-class InvalidRequest(ChatlogError):
-    code = "invalid"
-
-
-class NotVisible(ChatlogError):
-    """Unknown, or not open to this caller: the two are deliberately indistinguishable."""
-
-    code = "not_visible"
-
-
-class RateLimited(ChatlogError):
-    code = "rate_limited"
+__all__ = [
+    "ChatlogError", "InvalidRequest", "NotVisible", "RateLimited", "ChatlogService",
+]
 
 
 CHAT_NOT_VISIBLE = "找不到这个会话，或它没有对你开放。用 list_chats 查看你能读的会话。"
@@ -225,6 +213,7 @@ class ChatlogService:
         settings: Settings,
         *,
         clock: Callable[[], float] = time.time,
+        project_names: ProjectNames | None = None,
     ) -> None:
         self.store = store
         self.policy = policy
@@ -232,6 +221,7 @@ class ChatlogService:
         self.settings = settings
         self.tz = settings.archive_tz
         self._clock = clock
+        self._project_names = project_names
         self._limiter = RateLimiter(settings.rate_per_minute)
 
     # ----- plumbing -----
@@ -264,8 +254,9 @@ class ChatlogService:
                     )
                 )
 
-    def _scope(self, principal: Principal, *, include_dissolved: bool) -> ThreadScope:
-        return self.policy.scope(principal, include_dissolved=include_dissolved)
+    def _scope(self, principal: Principal, *, include_dissolved: bool,
+               project: str | None = None) -> ThreadScope:
+        return self.policy.scope(principal, include_dissolved=include_dissolved, project=project)
 
     def _time(self, value: str | None, *, end: bool = False) -> int | None:
         if value is None or not str(value).strip():
@@ -315,7 +306,7 @@ class ChatlogService:
     def _names(self, scope: ThreadScope) -> dict[ThreadKey, str]:
         return {t.key: t.name for t in self.store.list_threads(scope)}
 
-    def _chat_view(self, thread: ThreadInfo) -> ChatView:
+    def _chat_view(self, thread: ThreadInfo, projects: list[str] | None = None) -> ChatView:
         return ChatView(
             chat_id=thread.key.external_id,
             name=thread.name,
@@ -325,8 +316,20 @@ class ChatlogService:
             first_time=iso_ms(thread.first_ts, self.tz),
             last_time=iso_ms(thread.last_ts, self.tz),
             doc_count=thread.doc_count,
+            projects=projects if projects is not None else list(self._projects_of(thread.key)),
             resource_uri=chat_uri(thread.key.external_id),
         )
+
+    def _projects_of(self, key: ThreadKey) -> tuple[str, ...]:
+        return self._project_names.projects_of(key) if self._project_names is not None else ()
+
+    def _no_project_threads(self, principal: Principal, project: str) -> str:
+        """Why a project filter found nothing, naming only projects of threads the caller can read."""
+        readable = self.store.list_threads(self._scope(principal, include_dissolved=True))
+        mine = sorted({name for t in readable for name in self._projects_of(t.key)})
+        hint = f"你能读的群登记在这些项目下：{'、'.join(mine)}。" if mine else "你能读的群都没有登记到项目下。"
+        return (f"项目「{project}」下没有你能读的群（群要登记在这个项目下、对 AI 开放，"
+                f"且你在 chatlogger 里配置过；项目名要和 PM 助理里的一致）。{hint}")
 
     def citation(self, key: ThreadKey, chat_name: str, sender: str, ts: int) -> str:
         label = CHANNEL_LABELS.get(key.channel, key.channel)
@@ -381,12 +384,14 @@ class ChatlogService:
         active_since: str | None = None,
         include_dissolved: bool = False,
         limit: int | None = None,
+        project: str | None = None,
     ) -> ChatList:
         """Chats the caller may read, most recently active first."""
-        args = {"query": query, "active_since": active_since, "include_dissolved": include_dissolved, "limit": limit}
+        args = {"query": query, "active_since": active_since, "include_dissolved": include_dissolved,
+                "limit": limit, "project": project}
 
         def run(call: _Call) -> ChatList:
-            scope = self._scope(principal, include_dissolved=include_dissolved)
+            scope = self._scope(principal, include_dissolved=include_dissolved, project=project)
             threads = self.store.list_threads(
                 scope,
                 name_query=(query or "").strip() or None,
@@ -397,12 +402,15 @@ class ChatlogService:
             call.threads.update(t.key.external_id for t in threads)
             notes = []
             if not threads:
-                notes.append(
-                    "没有可读的会话。会话默认不对 AI 开放，需要管理员用 `python -m chatlog_core expose on` 开放，"
-                    "并且只能看到你自己在 chatlogger 里配置过的群。"
-                    if not query and not active_since
-                    else "没有符合条件的会话；可以换个名称片段，或去掉 active_since。"
-                )
+                if project is not None:
+                    notes.append(self._no_project_threads(principal, project))
+                elif not query and not active_since:
+                    notes.append(
+                        "没有可读的会话。会话默认不对 AI 开放，需要管理员用 `python -m chatlog_core expose on` 开放，"
+                        "并且只能看到你自己在 chatlogger 里配置过的群。"
+                    )
+                else:
+                    notes.append("没有符合条件的会话；可以换个名称片段，或去掉 active_since。")
             return ChatList([self._chat_view(t) for t in threads], notes)
 
         return self._run(principal, "list_chats", args, run)
@@ -422,10 +430,12 @@ class ChatlogService:
         limit: int | None = None,
         cursor: str | None = None,
         include_dissolved: bool = False,
+        project: str | None = None,
     ) -> SearchResult:
         """Messages containing every term of ``query``, newest first."""
         args = {"query": query, "chat": chat, "sender": sender, "since": since, "until": until,
-                "types": types, "limit": limit, "cursor": bool(cursor), "include_dissolved": include_dissolved}
+                "types": types, "limit": limit, "cursor": bool(cursor), "include_dissolved": include_dissolved,
+                "project": project}
 
         def run(call: _Call) -> SearchResult:
             terms = search_terms(query)
@@ -433,7 +443,7 @@ class ChatlogService:
                 raise InvalidRequest("query 不能为空：写要找的词，多个词用空格分开（都要出现），整句用引号。")
             size = _clamp(limit, self.settings.search_default_limit, self.settings.search_max_limit)
             # a chat named explicitly is searchable whatever its status, as in read_messages
-            scope = self._scope(principal, include_dissolved=include_dissolved or bool(chat))
+            scope = self._scope(principal, include_dissolved=include_dissolved or bool(chat), project=project)
             thread = self._resolve_chat(scope, chat) if chat else None
             start, end = self._range(since, until)
             kinds = self._kinds(types)
@@ -449,7 +459,8 @@ class ChatlogService:
             flt = MessageFilter(since=start, until=end, sender=(sender or "").strip() or None, kinds=kinds,
                                 thread=thread.key if thread else None)
             params = {"terms": [t.lower() for t in terms], "chat": str(flt.thread or ""), "sender": flt.sender,
-                      "since": start, "until": end, "kinds": sorted(kinds or ()), "dissolved": include_dissolved}
+                      "since": start, "until": end, "kinds": sorted(kinds or ()), "dissolved": include_dissolved,
+                      "project": project}
             after = _state_position(decode_cursor(cursor, "search", params)) if cursor else None
             found = self.store.search(scope, terms, flt, limit=size + 1, after=after, newest_first=True)
             names = self._names(scope)
@@ -482,7 +493,10 @@ class ChatlogService:
                                            names.get(doc.thread, doc.thread.external_id), doc.url, text,
                                            doc_uri(doc.token)))
             if not hits and not doc_hits:
-                notes.append("没有找到。可以换同义词、减少检索词、放宽时间范围，或用 list_chats 确认会话已开放。")
+                if project is not None and not self.store.list_threads(scope, limit=1):
+                    notes.append(self._no_project_threads(principal, project))
+                else:
+                    notes.append("没有找到。可以换同义词、减少检索词、放宽时间范围，或用 list_chats 确认会话已开放。")
             call.count = len(hits) + len(doc_hits)
             call.threads.update(h.message.chat_id for h in hits)
             call.threads.update(d.chat_id for d in doc_hits)

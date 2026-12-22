@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from chatlog_core.access import WhitelistPolicy
 from chatlog_core.directory import ChatloggerDirectory
 from chatlog_core.indexer import Indexer
+from chatlog_core.projects import ProjectLinks
 from chatlog_core.settings import Settings
 from chatlog_core.sources.feishu_md import FeishuMarkdownSource
 from chatlog_core.state import StateStore
@@ -28,6 +29,7 @@ class Core:
     directory: ChatloggerDirectory
     indexer: Indexer
     policy: WhitelistPolicy
+    projects: ProjectLinks | None = None
 
     @classmethod
     def open(cls, settings: Settings | None = None) -> Core:
@@ -36,6 +38,12 @@ class Core:
         store = SqliteMessageStore(settings.index_db)
         state = StateStore(settings.state_db)
         directory = ChatloggerDirectory(settings.source_db, ttl=settings.directory_ttl)
+        projects = (
+            ProjectLinks(settings.projects_url, settings.key_check_secret or "",
+                         store=store, directory=directory, exposure=state)
+            if settings.projects_url
+            else None
+        )
         return cls(
             settings=settings,
             source=source,
@@ -43,7 +51,8 @@ class Core:
             state=state,
             directory=directory,
             indexer=Indexer(source, store, directory),
-            policy=WhitelistPolicy(directory, state),
+            policy=WhitelistPolicy(directory, state, projects=projects),
+            projects=projects,
         )
 
     def close(self) -> None:

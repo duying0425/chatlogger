@@ -92,6 +92,26 @@ async def index_loop(core: Core, interval: float) -> None:
         await anyio.sleep(interval)
 
 
+async def projects_loop(core: Core, interval: float) -> None:
+    """Mirror pm-assist's project registry: once at startup, then every interval.
+
+    A failing sync keeps the previous data (the sync itself logs); failures
+    here are only logged as well, so one bad reply never stops the loop.
+    """
+    while True:
+        if core.projects is not None:
+            try:
+                result = await anyio.to_thread.run_sync(core.projects.sync)
+                if result.error:
+                    log.warning("projects sync failed: %s; retrying in %.0fs", result.error, interval)
+                else:
+                    log.info("projects: %d chats sent, %d registered, %d open via projects in %.2fs",
+                             result.threads_sent, result.registered, result.opened, result.seconds)
+            except Exception:
+                log.exception("projects sync failed unexpectedly; retrying in %.0fs", interval)
+        await anyio.sleep(interval)
+
+
 def auth_stack(settings: Settings, *, jwks_client: SigningKeySource | None = None) -> tuple[TokenVerifier, AuthSettings]:
     """The token verifier and auth settings for the HTTP server, from ``settings``.
 
@@ -171,7 +191,7 @@ def create_app(
     """
     settings = settings or Settings.from_env()
     core = core or Core.open(settings)
-    service = ChatlogService(core.store, core.policy, core.state, settings)
+    service = ChatlogService(core.store, core.policy, core.state, settings, project_names=core.projects)
     token_verifier, auth = auth_stack(settings, jwks_client=jwks_client)
     server = build_server(service, token_principal, settings=settings, token_verifier=token_verifier, auth=auth)
 
@@ -198,6 +218,8 @@ def create_app(
             async with anyio.create_task_group() as tasks:
                 if settings.index_interval > 0:
                     tasks.start_soon(index_loop, core, settings.index_interval)
+                if core.projects is not None:
+                    tasks.start_soon(projects_loop, core, settings.projects_interval)
                 try:
                     yield state
                 finally:

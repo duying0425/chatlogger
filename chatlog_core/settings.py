@@ -129,6 +129,13 @@ class Settings:
     key_check_secret: str | None = None
     """The service secret registered in the business service's ``KEY_CHECK_CLIENTS``."""
 
+    # --- pm-assist projects (thread ↔ project registry, synced every interval) ---
+    projects_url: str | None = None
+    """The business service's project-sync endpoint, e.g. ``http://business:8000/api/chatlog/sync``;
+    unset means projects are not linked (no sync, no ``project`` filter). Uses ``key_check_secret``."""
+    projects_interval: float = 60.0
+    """Seconds between project syncs (minimum 10; the first sync runs at startup)."""
+
     @property
     def archive_tz(self) -> timezone:
         return timezone(timedelta(hours=self.archive_utc_offset_hours))
@@ -157,6 +164,12 @@ class Settings:
             raise SettingsError(
                 "CHATLOG_KEY_CHECK_URL and CHATLOG_KEY_CHECK_SECRET must be set together"
                 " (both or neither) to accept pm-assist personal keys"
+            )
+        projects_url = env.get("CHATLOG_PROJECTS_URL", "").strip() or None
+        if projects_url and not key_check_secret:
+            raise SettingsError(
+                "CHATLOG_PROJECTS_URL requires CHATLOG_KEY_CHECK_SECRET"
+                " (the same service secret the business service checks)"
             )
         settings = cls(
             cache_dir=cache_dir,
@@ -187,6 +200,8 @@ class Settings:
             oauth_audience=env.get("CHATLOG_OAUTH_AUDIENCE", "").strip() or public_url,
             key_check_url=key_check_url,
             key_check_secret=key_check_secret,
+            projects_url=projects_url,
+            projects_interval=_float(env, "CHATLOG_PROJECTS_INTERVAL", 60.0, minimum=10),
         )
         if settings.search_default_limit > settings.search_max_limit:
             raise SettingsError("CHATLOG_SEARCH_DEFAULT_LIMIT exceeds CHATLOG_SEARCH_MAX_LIMIT")
@@ -224,6 +239,8 @@ ENV = (
     "CHATLOG_OAUTH_AUDIENCE",
     "CHATLOG_KEY_CHECK_URL",
     "CHATLOG_KEY_CHECK_SECRET",
+    "CHATLOG_PROJECTS_URL",
+    "CHATLOG_PROJECTS_INTERVAL",
 )
 """Environment variables understood by ``Settings.from_env``."""
 
